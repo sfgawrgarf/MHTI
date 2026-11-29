@@ -131,8 +131,8 @@ class ManualJobService:
                 "scan_path": (
                     job.scan_path
                     if job.scan_locator and job.scan_locator.provider == StorageProvider.P115
-                    else str(validate_scrape_source(job.scan_path, _link_mode_to_organize_mode(job.link_mode)))
-                    if Path(job.scan_path).is_file() else str(validate_media_path(job.scan_path))
+                    else str(validate_scrape_source(job.scan_path, _link_mode_to_organize_mode(job.link_mode),
+                                                    allow_directory=True))
                 ),
                 "target_folder": (
                     job.target_folder

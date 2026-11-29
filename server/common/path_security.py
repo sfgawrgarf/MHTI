@@ -89,10 +89,14 @@ def validate_media_path(
     return resolved
 
 
-def validate_scrape_source(raw_path: str, mode, **options) -> Path:
+def validate_scrape_source(raw_path: str, mode, *, allow_directory: bool = False, **options) -> Path:
     resolved = validate_media_path(raw_path, **options)
-    if mode in (None, "move") and Path(raw_path).is_symlink():
-        raise PathSecurityError("移动模式不能将软链接作为输入，请选择原片或复制模式")
+    if mode in (None, "move") and not (allow_directory and resolved.is_dir()):
+        # Resolve the parent separately to distinguish a final symlink from
+        # an ordinary file beneath a symlinked media directory.
+        entry = Path(os.path.normpath(raw_path))
+        if resolved != validate_media_path(str(entry.parent)) / entry.name:
+            raise PathSecurityError("移动模式不能将软链接作为输入，请选择原片或复制模式")
     return resolved
 
 
