@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
-from server.common.path_security import validate_media_path
+from server.common.path_security import validate_media_path, validate_output_entry, validate_media_file_entry
 from server.infrastructure.file_operations import publish_file
 from server.infrastructure.file_journal import operation_kind
 from server.infrastructure.log_security import safe_log_value
@@ -222,7 +222,7 @@ class ScraperMediaPipeline:
             已移动的字幕文件路径列表。
         """
         source_path = validate_media_path(source_video_path)
-        dest_path = validate_media_path(dest_video_path)
+        dest_path = validate_output_entry(Path(dest_video_path))
         source_folder = source_path.parent
         dest_folder = dest_path.parent
         source_stem = source_path.stem
@@ -237,15 +237,25 @@ class ScraperMediaPipeline:
             return moved_subtitles
 
         # 查找匹配的字幕
-        for sub in scan_result.subtitles:
+        subtitles = sorted((sub for sub in scan_result.subtitles if Path(sub.path).parent.resolve() == source_folder),
+                           key=lambda sub: sub.filename)
+        source_entries = {source_folder / Path(sub.path).name for sub in subtitles}
+        planned_paths = set()
+        for sub in subtitles:
             check_file_cancelled()
-            if Path(sub.path).parent.resolve() != source_folder:
-                continue
             sub_base = self.subtitle_service._get_base_name(sub.filename)
             if self.subtitle_service._names_match(source_stem, sub_base):
                 language = f".{sub.language.value}" if sub.language else ""
-                final_path = validate_media_path(str(dest_folder / f"{dest_stem}{language}{sub.extension}"))
-                source_subtitle = validate_media_path(sub.path, must_exist=True, require_file=True)
+                final_path = validate_output_entry(dest_folder / f"{dest_stem}{language}{sub.extension}")
+                source_subtitle = validate_media_file_entry(sub.path)
+                if source_subtitle.is_symlink() and link_mode in (None, OrganizeMode.MOVE):
+                    logger.warning("跳过软链接字幕输入: %s", source_subtitle)
+                    continue
+                track = 1
+                while final_path in planned_paths or (final_path in source_entries and final_path != source_subtitle):
+                    track += 1
+                    final_path = validate_output_entry(dest_folder / f"{dest_stem}.track{track}{language}{sub.extension}")
+                planned_paths.add(final_path)
                 try:
                     with operation_kind("sidecar"):
                         publish_file(source_subtitle, final_path, link_mode,

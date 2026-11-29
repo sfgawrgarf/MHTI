@@ -89,6 +89,13 @@ def validate_media_path(
     return resolved
 
 
+def validate_scrape_source(raw_path: str, mode, **options) -> Path:
+    resolved = validate_media_path(raw_path, **options)
+    if mode in (None, "move") and Path(raw_path).is_symlink():
+        raise PathSecurityError("移动模式不能将软链接作为输入，请选择原片或复制模式")
+    return resolved
+
+
 def validate_output_entry(path: Path) -> Path:
     """Validate the output namespace while retaining the final directory entry."""
     validate_media_path(str(path))

@@ -109,6 +109,9 @@ class ScrapeByIdRequest(_StorageValidatedScrapeRequest):
 class ScrapeResult(BaseModel):
     """Result of a scrape operation."""
 
+    _source_fingerprint: str | None = None
+    _target_signature: dict | None = None
+
     file_path: str
     status: ScrapeStatus
     message: str | None = None

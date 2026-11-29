@@ -33,12 +33,12 @@ def operation_kind(value: str):
         kind.reset(token)
 
 
-_retry_input: ContextVar[tuple[Path, dict] | None] = ContextVar("retry_input", default=None)
+_retry_input: ContextVar[tuple[Path, dict, bool] | None] = ContextVar("retry_input", default=None)
 
 
 @contextmanager
-def verified_input(path: str | None, identity: dict | None):
-    token = _retry_input.set((Path(path), identity) if path and identity else None)
+def verified_input(path: str | None, identity: dict | None, *, defer_move=True):
+    token = _retry_input.set((Path(path), identity, defer_move) if path and identity else None)
     try:
         yield
     finally:
@@ -112,7 +112,7 @@ def begin_publish(source: Path, destination: Path, mode) -> dict | None:
         return None
     return new_record(kind.get(), source=str(source), destination=str(destination),
                       mode=getattr(mode, 'value', mode), source_signature=signature(source),
-                      details=details.get(), verified_retry=kind.get() == 'media' and _retry_input.get() is not None)
+                      details=details.get(), verified_retry=kind.get() == 'media' and bool(_retry_input.get() and _retry_input.get()[2]))
 
 
 def _identity(path: Path) -> dict | None:

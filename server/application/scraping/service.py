@@ -24,7 +24,7 @@ from server.application.scraping.media_pipeline import ScraperMediaPipeline
 from server.application.scraping.metadata_resolver import ScraperMetadataResolver
 from server.application.scraping.output_writer import OutputWriter, _get_mode_name
 from server.application.scraping.p115_storage_provider import P115StorageProvider
-from server.common.path_security import PathSecurityError, validate_media_path
+from server.common.path_security import PathSecurityError, validate_media_path, validate_scrape_source
 from server.domain.artifacts.image_service import ImageService
 from server.domain.artifacts.nfo_service import NFOService
 from server.domain.artifacts.rename_service import RenameService
@@ -65,6 +65,10 @@ LogUpdateCallback = Callable[[list[ScrapeLogStep]], Awaitable[None]]
 # 匹配已确定（TMDB ID + 季 + 集）时的回调：调用方据此落库，
 # 超时/失败前已确定的匹配才不会丢（重试时直接沿用，不必重新搜索）
 MatchResolvedCallback = Callable[[int, int, int], Awaitable[None]]
+
+
+class MetadataPending(OSError):
+    """The media is published and only metadata needs recovery."""
 
 
 class ScraperService:
@@ -523,12 +527,17 @@ class ScraperService:
         from server.infrastructure import file_journal
 
         options = {"allow_staged_source": True} if allow_staged_source else {}
+        import uuid
+        direct = file_journal.owner.get() is None
+        direct_owner = "direct-" + uuid.uuid4().hex if direct else None
+        owner_token = file_journal.owner.set(direct_owner) if direct else None
         plan = None
         completed = False
         details_token = file_journal.details.set({
             "tmdb_id": result.selected_id, "title": title, "season": season, "episode": episode,
         })
         try:
+            result._source_fingerprint = await run_file_io(MediaIdentityService.fingerprint, source_display_path)
             async with reserve_destination(self.rename_service, rename_request, metadata_dir=metadata_dir, **options) as destination:
                 plan = await run_file_io(file_journal.MetadataPlan.create, destination, metadata_dir)
                 nfo_path, _, _ = await self._write_local_metadata_only(
@@ -547,12 +556,25 @@ class ScraperService:
                     move_step=move_step, notify_log_update=notify_log_update,
                     result=result, destination_override=destination, **options,
                 )
-                await run_file_io(plan.commit)
+                receipts = file_journal.read_records(file_journal.owner.get())
+                media = next((item for item in reversed(receipts)
+                             if item['kind'] == 'media' and item['destination'] == str(destination)), None)
+                if media:
+                    result._target_signature = media.get('payload_signature')
+                try:
+                    await run_file_io(plan.commit)
+                except Exception as exc:
+                    if direct and media and file_journal.owns_destination(media):
+                        raise MetadataPending(f"视频已移至 {destination}，元数据待恢复: {exc}") from exc
+                    raise
                 if nfo_path:
                     relative = Path(nfo_path).relative_to(plan.content)
                     result.nfo_path = str(Path(plan.record['final_series']).parent / relative)
-                if file_journal.owner.get() is None:
+                if direct:
                     await run_file_io(plan.cleanup)
+                    for item in receipts:
+                        if item["kind"] == "media":
+                            await run_file_io(file_journal.finish_record, item)
                 completed = True
                 return folders
         except FileExistsError as exc:
@@ -564,8 +586,13 @@ class ScraperService:
             file_journal.details.reset(details_token)
             # Workers reconcile durable receipts even when cancellation arrives
             # after publication but before this coroutine receives the result.
-            if plan is not None and not completed and file_journal.owner.get() is None:
-                await run_file_io(plan.rollback)
+            if owner_token is not None:
+                file_journal.owner.reset(owner_token)
+                if plan is not None and not completed:
+                    from server.application.file_recovery import reconcile_direct
+                    records = file_journal.read_records(direct_owner)
+                    if not any(row['kind'] == 'media' and file_journal.owns_destination(row) for row in records):
+                        await run_file_io(reconcile_direct, records)
 
     async def _record_media_version(
         self,
@@ -576,11 +603,13 @@ class ScraperService:
         season: int,
         episode: int,
         title: str | None,
+        source_fingerprint: str | None = None, target_signature: dict | None = None,
     ) -> None:
         """Persist a published media version without changing output status."""
         if tmdb_id is None or not target_path:
             return
         await MediaIdentityService().record(
+            source_fingerprint=source_fingerprint, target_signature=target_signature,
             file_path=file_path,
             target_path=target_path,
             tmdb_id=tmdb_id,
@@ -625,6 +654,7 @@ class ScraperService:
         warnings: list[str] = []
         try:
             await self._record_media_version(
+                source_fingerprint=result._source_fingerprint, target_signature=result._target_signature,
                 file_path=file_path,
                 target_path=result.dest_path,
                 tmdb_id=tmdb_id,
@@ -875,7 +905,15 @@ class ScraperService:
                         year=year,
                         advanced_settings=request.advanced_settings,
                     )
+                    from server.infrastructure import file_journal
                     result.dest_path = dest.path
+                    cloud_details = dict(tmdb_id=series.id, title=series.name, season=season_num, episode=episode_num)
+                    if plan:
+                        plan.record.update(cloud_published=True, remote_path=dest.path, details=cloud_details)
+                        file_journal.save(plan.record)
+                    elif file_journal.owner.get():
+                        file_journal.new_record('cloud', cloud_published=True, remote_path=dest.path,
+                                                details=cloud_details, destination=dest.path)
                     if plan and nfo_path:
                         result.nfo_path = str(Path(metadata_dir) / Path(nfo_path).relative_to(plan.content))
             elif provider_source:
@@ -887,6 +925,11 @@ class ScraperService:
             else:
                 await publish_local(source_path)
         except FileExistsError:
+            result.scrape_logs = scrape_logs
+            return result
+        except MetadataPending as exc:
+            result.status = ScrapeStatus.NFO_FAILED
+            result.message = str(exc)
             result.scrape_logs = scrape_logs
             return result
         except Exception as exc:
@@ -1009,8 +1052,8 @@ class ScraperService:
         # Validate local sources before any metadata lookup or file operation.
         if not self._is_provider_source(request.file_locator):
             try:
-                path = validate_media_path(
-                    file_path,
+                path = validate_scrape_source(
+                    file_path, request.link_mode,
                     must_exist=True,
                     require_file=True,
                 )
@@ -1511,8 +1554,8 @@ class ScraperService:
 
         if not self._is_provider_source(request.file_locator):
             try:
-                validate_media_path(
-                    file_path,
+                validate_scrape_source(
+                    file_path, request.link_mode,
                     must_exist=True,
                     require_file=True,
                 )
@@ -1692,8 +1735,8 @@ class ScraperService:
 
         if not self._is_provider_source(request.file_locator):
             try:
-                validate_media_path(
-                    file_path,
+                validate_scrape_source(
+                    file_path, request.link_mode,
                     must_exist=True,
                     require_file=True,
                 )

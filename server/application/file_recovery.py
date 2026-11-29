@@ -117,6 +117,7 @@ async def _reconcile_job(service, job_id, records):
         await _cleanup_superseded(service, job_id, media, stages, plans)
         return
     outputs = []
+    cloud = next((item for item in records if item.get('cloud_published')), None)
     try:
         failed_retry = (not job.output_committed_at and job.status not in
                         {ScrapeJobStatus.SUCCESS, ScrapeJobStatus.RUNNING, ScrapeJobStatus.PENDING}
@@ -167,6 +168,7 @@ async def _reconcile_job(service, job_id, records):
                 history_record_id=history_id,
                 source_path='' if job.continuation_history_id else job.file_path,
                 source_signature=(output.get('source_signature') if job.file_path == output['source'] else None),
+                target_signature=output['payload_signature'],
                 target_path=output['destination'], tmdb_id=data.get('tmdb_id') or job.correction_tmdb_id or record.tmdb_id,
                 title=data.get('title') or record.title,
                 season=data.get('season', record.season_number), episode=data.get('episode', record.episode_number),
@@ -178,8 +180,17 @@ async def _reconcile_job(service, job_id, records):
                 await run_file_io(plan.commit)
             else:
                 await run_file_io(plan.rollback, cleanup=False)
-        if outputs:
-            if (job.status in {ScrapeJobStatus.RUNNING, ScrapeJobStatus.PENDING}
+        if cloud and not outputs:
+            # Older receipts store the projected metadata path, relative to the cloud root.
+            target = cloud.get('remote_path') or str(Path(job.output_dir).joinpath(*Path(cloud['destination']).parts[-3:]))
+            data = cloud.get('details') or {}
+            if record is None:
+                raise journal.RecoveryConflict("云端产物已写入但缺少任务历史")
+            if not await history.update_record(history_id, folder_path=build_record_folder_path(job.file_path, target),
+                                               expected_job_id=job_id):
+                raise journal.RecoveryConflict("云端产物的历史归属已变化")
+        if outputs or cloud:
+            if (cloud and job.status != ScrapeJobStatus.SUCCESS or job.status in {ScrapeJobStatus.RUNNING, ScrapeJobStatus.PENDING}
                     or (job.status == ScrapeJobStatus.SUCCESS and not committed)):
                 # History success can precede the final job/correction commit.
                 # Finish that interrupted transaction after verifying outputs.
@@ -209,6 +220,8 @@ async def _reconcile_job(service, job_id, records):
                 await run_file_io(plan.cleanup)
             for item in media:
                 await run_file_io(journal.finish_record, item)
+            if cloud and cloud['kind'] == 'cloud':
+                await run_file_io(journal.forget, cloud)
         except journal.RecoveryConflict:
             raise  # An ownership conflict still needs explicit inspection.
         except OSError as exc:
@@ -251,14 +264,54 @@ async def _reconcile_job(service, job_id, records):
                                         })
 
 
+def reconcile_direct(records):
+    """Finish synchronous API publications without re-running a media operation."""
+    media = [row for row in records if row['kind'] == 'media']
+    try:
+        owned = [row for row in media if journal.owns_destination(row)]
+        if any(row not in owned and row['phase'] in {'complete', 'published'} for row in media):
+            raise journal.RecoveryConflict("直接刮削产物已变化")
+        for row in records:
+            if row['kind'] != 'metadata':
+                continue
+            plan = journal.MetadataPlan(row)
+            if row.get('cloud_published') or any(item['destination'] == row['destination'] for item in owned):
+                plan.commit()
+                plan.cleanup()
+            else:
+                plan.rollback()
+        for row in owned:
+            _finish_move(row)
+        for row in media:
+            journal.finish_record(row)
+    except (OSError, ValueError):
+        logger.exception("直接刮削待恢复，保留文件操作记录")
+
+
 async def reconcile_file_operations(service, job_id=None):
     records = await run_file_io(journal.read_records, job_id)
     grouped = {}
     for record in records:
-        if record.get('owner'):
+        if record['kind'] == 'cloud_move':
+            from server.application.scraping.p115_storage_provider import P115StorageProvider
+            from server.domain.system.config_service import ConfigService
+            try:
+                provider = P115StorageProvider(ConfigService(db_path=service.db_path if service else None))
+                await asyncio.wait_for(provider.restore_interrupted_move(record), timeout=20)
+            except Exception as exc:
+                logger.warning("115 移动恢复待确认: %s", exc)
+                if record.get('owner'):
+                    await service.update_job(record['owner'], status=ScrapeJobStatus.PENDING_ACTION,
+                                             error_message="115 移动结果待确认，保留恢复记录")
+        elif not record.get('owner') and record.get('cloud_published'):
+            await run_file_io(reconcile_direct, [record])
+        elif record.get('owner') and record['kind'] != 'cloud_copy_pending':
             grouped.setdefault(record['owner'], []).append(record)
     for owner, items in grouped.items():
-        await _reconcile_job(service, owner, items)
+        if owner.startswith("direct-"):
+            await run_file_io(reconcile_direct, items)
+        else:
+            await _reconcile_job(service, owner, items)
 
 
 async def drain_recovery(service, job_id, *, cancelled=False):

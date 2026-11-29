@@ -26,7 +26,7 @@ class ScrapedFileService:
         return await self._add_record(data, signature(Path(data.source_path)), expected_job_id)
 
     async def _add_record(self, data: ScrapedFileCreate, source_signature: dict | None,
-                          expected_job_id: str | None) -> ScrapedFile:
+                          expected_job_id: str | None, target_signature=None) -> ScrapedFile:
         record_id = str(uuid.uuid4())[:8]
         now = datetime.now()
 
@@ -42,7 +42,7 @@ class ScrapedFileService:
             scraped_at=now.isoformat(),
             history_record_id=data.history_record_id,
             source_signature=source_signature,
-            expected_job_id=expected_job_id,
+            expected_job_id=expected_job_id, target_signature=target_signature,
         )
 
         return ScrapedFile(
@@ -68,6 +68,7 @@ class ScrapedFileService:
         season: int | None,
         episode: int | None,
         title: str | None,
+        target_signature: dict | None = None,
         replace_existing: bool = False,
         source_signature: dict | None = None,
         expected_job_id: str | None = None,
@@ -88,6 +89,16 @@ class ScrapedFileService:
         except OSError:
             file_size = 0
 
+        from server.infrastructure import file_journal
+        owner = expected_job_id or file_journal.owner.get()
+        if owner and target_signature is None:
+            for receipt in reversed(file_journal.read_records(owner)):
+                if receipt["kind"] == "media" and receipt["destination"] == target_path:
+                    target_signature = receipt.get("payload_signature")
+                    if not target_signature or not file_journal.owns_destination(receipt):
+                        raise file_journal.RecoveryConflict("产物已变化，不能登记当前文件")
+                    break
+
         if replace_existing:
             updated = await self._repo.update_by_history_record(
                 history_record_id=history_record_id,
@@ -99,7 +110,7 @@ class ScrapedFileService:
                 episode=episode,
                 title=title,
                 scraped_at=datetime.now().isoformat(),
-                expected_job_id=expected_job_id,
+                expected_job_id=expected_job_id, target_signature=target_signature,
                 source_signature=source_signature,
             )
             if updated:
@@ -116,7 +127,7 @@ class ScrapedFileService:
                 title=title,
                 history_record_id=history_record_id,
             ),
-            source_signature, expected_job_id,
+            source_signature, expected_job_id, target_signature,
         )
 
     async def list_by_history_record(self, history_record_id: str) -> list[ScrapedFile]:
@@ -165,6 +176,9 @@ class ScrapedFileService:
     async def clear_all(self) -> int:
         """Clear all registrations."""
         return await self._repo.clear_all()
+
+    async def detach_removed_paths(self, history_id: str, paths: list[str]) -> None:
+        await self._repo.detach_removed_paths(history_id, paths)
 
     async def delete_by_any_paths(self, paths: list[str]) -> int:
         """按源路径或产物路径删除记录（物理删除文件后清登记用）。"""

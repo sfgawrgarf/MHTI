@@ -37,14 +37,18 @@ logger = logging.getLogger(__name__)
 from server.domain.media.file_service import SUPPORTED_VIDEO_EXTENSIONS as VIDEO_EXTENSIONS
 
 
-def _local_scan_snapshot(path: str) -> list[tuple[str, int, float]]:
+def _local_scan_snapshot(path: str) -> list[tuple[str, int, float, int, int]]:
     """Bounded scanning/stat work, executed outside the event-loop thread."""
     from server.domain.media.file_service import FileService
 
-    return [
-        (item.path, item.size, datetime.fromisoformat(item.mtime).timestamp() if item.mtime else 0.0)
-        for item in FileService().scan_folder(path)
-    ]
+    snapshot = []
+    for item in FileService().scan_folder(path):
+        try:
+            st = Path(item.path).stat()
+        except FileNotFoundError:
+            continue
+        snapshot.append((item.path, st.st_size, st.st_mtime, st.st_ino, st.st_mtime_ns))
+    return snapshot
 
 
 @dataclass
@@ -69,7 +73,8 @@ class VideoFileHandler(FileSystemEventHandler):
     def _is_video_file(self, path: str) -> bool:
         """检查是否为视频文件"""
         ext = Path(path).suffix.lower()
-        return ext in VIDEO_EXTENSIONS
+        from server.domain.media.file_service import is_internal_video_path
+        return ext in VIDEO_EXTENSIONS and not is_internal_video_path(Path(path))
 
     def on_created(self, event: FileCreatedEvent) -> None:
         """文件创建事件"""
@@ -145,7 +150,7 @@ class CompatStrategy(WatchStrategy):
     def __init__(self, folder: WatchedFolder, on_file_detected: Callable[[str, WatchedFolder], None]):
         super().__init__(folder, on_file_detected)
         self._scan_task: asyncio.Task | None = None
-        self._known_files: set[str] = set()
+        self._known_files: dict[str, tuple] = {}
 
     async def start(self) -> None:
         if self._running or not await run_file_io(Path(self.folder.path).exists):
@@ -169,7 +174,7 @@ class CompatStrategy(WatchStrategy):
 
     async def _init_known_files(self) -> None:
         self._known_files = {
-            path for path, _, _ in await run_file_io(_local_scan_snapshot, self.folder.path)
+            path: tuple(identity) for path, *identity in await run_file_io(_local_scan_snapshot, self.folder.path)
         }
 
     async def _scan_loop(self) -> None:
@@ -179,10 +184,11 @@ class CompatStrategy(WatchStrategy):
                 if not self._running:
                     break
                 current = {
-                    path for path, _, _ in await run_file_io(_local_scan_snapshot, self.folder.path)
+                    path: tuple(identity) for path, *identity in await run_file_io(_local_scan_snapshot, self.folder.path)
                 }
-                for fp in current - self._known_files:
-                    self.on_file_detected(fp, self.folder)
+                for fp, identity in current.items():
+                    if self._known_files.get(fp) != identity:
+                        self.on_file_detected(fp, self.folder)
                 self._known_files = current
             except asyncio.CancelledError:
                 break
@@ -200,6 +206,7 @@ class P115ScanStrategy(WatchStrategy):
     def __init__(self, folder: WatchedFolder, on_file_detected: Callable[[str, WatchedFolder], None]):
         super().__init__(folder, on_file_detected)
         self._scan_task: asyncio.Task | None = None
+        self._needs_baseline = False
         self._known_file_ids: set[str] = set()
         self._p115_service: Any = None
         # 新检测文件的元数据（file_id/parent_id），供 _create_jobs_for_files 使用
@@ -221,6 +228,7 @@ class P115ScanStrategy(WatchStrategy):
         try:
             await self._init_known_files()
         except Exception as e:
+            self._needs_baseline = True
             logger.warning(f"[115监控] 初始扫描失败（可能未登录）: {e}")
         self._scan_task = asyncio.create_task(self._scan_loop())
         logger.info(f"[115监控] 开始监控: {self.folder.path}")
@@ -256,6 +264,10 @@ class P115ScanStrategy(WatchStrategy):
                 await asyncio.sleep(self.folder.scan_interval_seconds)
                 if not self._running:
                     break
+                if self._needs_baseline:
+                    await self._init_known_files()
+                    self._needs_baseline = False
+                    continue
                 svc = await self._get_p115_service()
                 entries = await svc.scan_folder(
                     path=self.folder.path,
@@ -316,11 +328,24 @@ class P115EventStrategy(WatchStrategy):
 
     async def _get_client(self):
         """懒加载 115 client。"""
-        if self._client is None:
-            from server.domain.integration.p115_service import P115Service
-            from server.domain.system.config_service import ConfigService
-            svc = P115Service(ConfigService())
-            self._client = await svc.load_logged_in_client()
+        from server.domain.integration.p115_service import P115Service
+        from server.domain.system.config_service import ConfigService
+        svc = P115Service(ConfigService())
+        config = await svc.config_service.get_115_config()
+        credentials = (config.cookies, config.app)
+        if not config.is_logged_in:
+            self._client = None
+            self._needs_baseline = True
+            raise ValueError("115 未登录")
+        if self._client is None or credentials != self._credentials:
+            if self._client is not None:
+                self._needs_baseline = True
+            self._client = await svc._load_p115_client_with_config(config)
+            self._credentials = credentials
+            self._last_update_time = 0
+            self._boundary_events.clear()
+            self._processed_file_ids.clear()
+            self.detected_meta.clear()
         return self._client
 
     async def start(self) -> None:
@@ -354,10 +379,7 @@ class P115EventStrategy(WatchStrategy):
 
         # 记录当前最大事件时间
         client = await self._get_client()
-        resp = await client.life_list(0, async_=True)
-        if not isinstance(resp, dict) or not resp.get("state"):
-            raise ValueError("115 生活事件初始化失败")
-        events = self._extract_events(resp)
+        events = await self._read_event_pages(client, baseline=True)
         if events:
             self._last_update_time = max(e["update_time"] for e in events)
             self._boundary_events = {self._event_key(e) for e in events if e.get("update_time", 0) == self._last_update_time}
@@ -369,9 +391,9 @@ class P115EventStrategy(WatchStrategy):
 
         svc = P115Service(ConfigService())
         paths = {}
-        if self.folder.file_id:
-            paths[str(self.folder.file_id)] = self.folder.path
-        await self._collect_subdir_ids(svc, self.folder.path, self.folder.file_id, paths=paths)
+        root_id = self.folder.file_id or await svc.resolve_directory_id_by_path(self.folder.path)
+        paths[str(root_id)] = self.folder.path
+        await self._collect_subdir_ids(svc, self.folder.path, str(root_id), paths=paths)
         self._directory_paths = paths
         self._watched_dir_ids = set(paths)
 
@@ -438,18 +460,21 @@ class P115EventStrategy(WatchStrategy):
     def _event_key(event: dict) -> str:
         return json.dumps(event, sort_keys=True, ensure_ascii=False, default=str)
 
-    async def _read_event_pages(self, client) -> list[dict]:
+    async def _read_event_pages(self, client, *, baseline=False) -> list[dict]:
         events = []
         payload = 0
         cursors = set()
+        boundary = self._last_update_time
         while True:
             response = await client.life_list(payload, async_=True)
             if not isinstance(response, dict) or not response.get("state"):
                 raise ValueError("115 生活事件读取失败")
             page = self._extract_events(response)
+            if baseline and not events and page:
+                boundary = max(item.get("update_time", 0) for item in page)
             events.extend(page)
             cursor = (response.get("data") or {}).get("last_data")
-            if not page or not cursor or min(item.get("update_time", 0) for item in page) < self._last_update_time:
+            if not page or not cursor or min(item.get("update_time", 0) for item in page) < boundary:
                 return events
             token = cursor if isinstance(cursor, str) else json.dumps(cursor, sort_keys=True)
             if token in cursors:
@@ -475,7 +500,10 @@ class P115EventStrategy(WatchStrategy):
 
                 if any(
                     str(item.get("parent_id", "")) not in getattr(self, "_directory_paths", {})
-                    for event in events for item in event.get("items", [])
+                    for event in events if event.get("behavior_type") in self.NEW_FILE_BEHAVIORS
+                    and (event.get("update_time", 0) > self._last_update_time
+                         or event.get("update_time", 0) == self._last_update_time and self._event_key(event) not in self._boundary_events)
+                    for item in event.get("items", [])
                 ):
                     await self._collect_dir_ids()
 
@@ -503,7 +531,7 @@ class P115EventStrategy(WatchStrategy):
                 self._boundary_events = boundary_events
 
                 # 定期刷新子目录 id 集合（每 10 轮刷新一次）
-                if self._loop_count % 10 == 0:
+                if self._loop_count and self._loop_count % 10 == 0:
                     try:
                         await self._collect_dir_ids()
                     except Exception:
@@ -852,7 +880,7 @@ class WatcherService:
                 continue
             stable_files: list[DetectedFile] = []
             current_time = time.time()
-            for filepath, size, modified_at in snapshot:
+            for filepath, size, modified_at, *_ in snapshot:
                 if filepath in pending_paths:
                     continue
                 if current_time - modified_at >= folder.file_stable_seconds:
@@ -938,9 +966,11 @@ class WatcherService:
         if strategy and isinstance(strategy, (P115ScanStrategy, P115EventStrategy)):
             strategy.detected_meta.pop(file_path, None)
 
-    def _remove_pending_paths(self, paths: set[str], folder: WatchedFolder) -> None:
+    def _remove_pending_paths(self, paths: set[str], folder: WatchedFolder, snapshot) -> None:
         """Remove only files whose handoff is complete or no longer possible."""
         for path in paths:
+            if self._pending_files.get(path) is not snapshot.get(path):
+                continue
             self._pending_files.pop(path, None)
             if folder.provider == "115":
                 self._discard_p115_meta(folder.id, path)
@@ -978,8 +1008,11 @@ class WatcherService:
         stable_by_folder: dict[str, tuple[list[DetectedFile], WatchedFolder]] = {}
         missing_local_paths: set[str] = set()
 
-        for path, pending in list(self._pending_files.items()):
+        snapshot = self._pending_files.copy()
+        for path, pending in snapshot.items():
             folder = await self.get_folder(pending.folder.id)
+            if self._pending_files.get(path) is not pending:
+                continue
             if (folder is None or not folder.enabled
                     or folder.path != pending.folder.path
                     or folder.provider != pending.folder.provider
@@ -1035,24 +1068,25 @@ class WatcherService:
                 logger.warning("暂时无法读取监控文件，稍后重试 %s: %s", path, exc)
 
         for path in missing_local_paths:
-            self._pending_files.pop(path, None)
+            if self._pending_files.get(path) is snapshot[path]:
+                self._pending_files.pop(path, None)
 
         for files, folder in stable_by_folder.values():
             paths = {file.path for file in files}
             if not folder.auto_scrape:
-                self._remove_pending_paths(paths, folder)
+                self._remove_pending_paths(paths, folder, snapshot)
                 continue
 
             logger.info(f"处理 {len(files)} 个稳定文件 (folder={folder.path})")
             completed = await self._create_jobs_for_files(files, folder)
-            self._remove_pending_paths(completed, folder)
+            self._remove_pending_paths(completed, folder, snapshot)
 
             # Back off failed files until the next stability interval instead
             # of retrying them on every five-second watcher tick.
             for file in files:
                 if file.path not in completed:
                     pending = self._pending_files.get(file.path)
-                    if pending is not None:
+                    if pending is snapshot[file.path]:
                         pending.detected_at = current_time
 
     async def _process_pending_files(self) -> None:
@@ -1251,7 +1285,11 @@ class WatcherService:
                         ),
                     ),
                 )
-                await scrape_service.create_job(job_create)
+                created = await scrape_service.create_job(job_create)
+                if created is None and file_locator:
+                    prior = await scrape_service.get_pending_job_by_path(file.path)
+                    if prior and prior.file_locator and prior.file_locator.file_id != file_locator.file_id:
+                        continue
                 completed.add(file.path)
             except Exception:
                 logger.exception("创建监控刮削任务失败，将保留等待重试: %s", file.path)

@@ -178,7 +178,7 @@ class ScrapeJobRepository(BaseRepository):
             return False
         return row is not None
 
-    async def list_media_version_targets(self, source_fingerprint: str) -> list[str]:
+    async def list_media_version_targets(self, source_fingerprint: str) -> list[tuple[str, str]]:
         """Return registered outputs; the application checks their availability."""
         async with self._connect() as db:
             cursor = await db.execute(
@@ -187,13 +187,13 @@ class ScrapeJobRepository(BaseRepository):
             if await cursor.fetchone() is None:
                 return []
             cursor = await db.execute(
-                "SELECT target_path FROM media_versions WHERE source_fingerprint = ?",
+                "SELECT target_path, target_signature FROM media_versions WHERE source_fingerprint = ?",
                 (source_fingerprint,),
             )
-            return [str(row[0]) for row in await cursor.fetchall() if row[0]]
+            return [(row[0], row[1]) for row in await cursor.fetchall() if row[0] and row[1]]
 
     async def has_skipped_history(
-        self, file_path: str, file_fingerprint: str | None
+        self, file_path: str, file_fingerprint: str | None, remote_id: str | None = None
     ) -> bool:
         """Return whether a watcher source was explicitly skipped by a user."""
         try:
@@ -206,12 +206,16 @@ class ScrapeJobRepository(BaseRepository):
                                             '$.skip_reason'), '') != 'automatic_duplicate')
                   AND (
                       (? IS NOT NULL AND file_fingerprint = ?)
-                      OR folder_path = ?
-                      OR instr(folder_path, ? || ' => ') = 1
+                      OR (file_fingerprint IS NULL AND (folder_path = ? OR instr(folder_path, ? || ' => ') = 1)
+                          AND (? IS NULL OR NOT EXISTS (
+                              SELECT 1 FROM scrape_jobs j WHERE j.id = history_records.scrape_job_id
+                              AND json_valid(j.file_locator)
+                              AND COALESCE(json_extract(j.file_locator, '$.file_id'), ?) != ?
+                          )))
                   )
                 LIMIT 1
                 """,
-                (file_fingerprint, file_fingerprint, file_path, file_path),
+                (file_fingerprint, file_fingerprint, file_path, file_path, remote_id, remote_id, remote_id),
             )
         except aiosqlite.OperationalError:
             return False

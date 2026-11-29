@@ -60,6 +60,7 @@ class ScrapedFileRepository(BaseRepository):
         title: str | None,
         scraped_at: str,
         history_record_id: str | None,
+        target_signature: dict | None = None,
         source_signature: dict | None = None,
         expected_job_id: str | None = None,
     ) -> None:
@@ -83,7 +84,7 @@ class ScrapedFileRepository(BaseRepository):
                     source_path, record_id,
                     source_path, target_path, file_size,
                     tmdb_id, season, episode, title,
-                    scraped_at, history_record_id, self._target_signature(target_path), json.dumps(source_signature, sort_keys=True) if source_signature else None,
+                    scraped_at, history_record_id, json.dumps(target_signature, sort_keys=True) if target_signature else self._target_signature(target_path), json.dumps(source_signature, sort_keys=True) if source_signature else None,
                 ) + ownership_params,
             )
             await db.commit()
@@ -100,6 +101,7 @@ class ScrapedFileRepository(BaseRepository):
         episode: int | None,
         title: str | None,
         scraped_at: str,
+        target_signature: dict | None = None,
         source_signature: dict | None = None,
         expected_job_id: str | None = None,
     ) -> int:
@@ -131,7 +133,7 @@ class ScrapedFileRepository(BaseRepository):
                 (
                     source_path or "", json.dumps(source_signature, sort_keys=True) if source_signature else None,
                     source_path or "", target_path, file_size, tmdb_id,
-                    season, episode, title, scraped_at, self._target_signature(target_path),
+                    season, episode, title, scraped_at, json.dumps(target_signature, sort_keys=True) if target_signature else self._target_signature(target_path),
                     history_record_id,
                 ) + ownership_params,
             )
@@ -209,6 +211,21 @@ class ScrapedFileRepository(BaseRepository):
     async def clear_all(self) -> int:
         """Delete all registrations."""
         return await self._execute("DELETE FROM scraped_files")
+
+    async def detach_removed_paths(self, history_id: str, paths: list[str]) -> None:
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            for path in paths:
+                await db.execute("DELETE FROM media_versions WHERE target_path = ? AND EXISTS "
+                                 "(SELECT 1 FROM scraped_files WHERE history_record_id = ? AND target_path = ?)",
+                                 (path, history_id, path))
+                await db.execute("UPDATE scraped_files SET source_signature = NULL "
+                                 "WHERE history_record_id = ? AND source_path = ?", (history_id, path))
+                await db.execute("UPDATE scraped_files SET target_path = NULL, target_signature = NULL "
+                                 "WHERE history_record_id = ? AND target_path = ?", (history_id, path))
+            await db.execute("DELETE FROM scraped_files WHERE history_record_id = ? "
+                             "AND source_signature IS NULL AND target_path IS NULL", (history_id,))
+            await db.commit()
 
     async def delete_by_any_paths(self, paths: list[str]) -> int:
         """按源路径或产物路径删除登记行。

@@ -222,17 +222,21 @@ class EmbyService:
         try:
             async with self._get_client(config) as client:
                 # 1. 搜索剧集
-                series = await self._search_series(
+                matches = await self._search_series(
                     client, request.series_name, request.tmdb_id, config
                 )
 
-                if not series:
+                if not matches:
                     return ConflictCheckResult(conflict_type=ConflictType.NO_CONFLICT)
 
                 # 2. 检查集是否存在
-                episode = await self._check_episode(
-                    client, series.id, request.season, request.episode
-                )
+                series = matches[0]
+                episode = None
+                for candidate in matches:
+                    episode = await self._check_episode(client, candidate.id, request.season, request.episode)
+                    if episode:
+                        series = candidate
+                        break
 
                 if episode:
                     return ConflictCheckResult(
@@ -261,7 +265,7 @@ class EmbyService:
         name: str,
         tmdb_id: int | None,
         config: EmbyConfig,
-    ) -> EmbySeriesMatch | None:
+    ) -> list[EmbySeriesMatch]:
         """在 Emby 中搜索剧集"""
         params: dict[str, str] = {
             "SearchTerm": name,
@@ -271,23 +275,6 @@ class EmbyService:
             "Fields": "ProviderIds,Path",  # 需要获取 ProviderIds
         }
 
-        async def search_pages(query: dict) -> list[dict]:
-            found = []
-            while True:
-                page_params = {**query, "StartIndex": str(len(found))} if found else query
-                resp = await client.get("/Items", params=page_params)
-                resp.raise_for_status()
-                page = resp.json()
-                entries = page.get("Items", [])
-                if not entries:
-                    break
-                if found and len(entries) <= len(found) and entries == found[-len(entries):]:
-                    raise ValueError("Emby 未推进搜索分页")
-                found.extend(entries)
-                if len(found) >= page.get("TotalRecordCount", len(found)):
-                    break
-            return found
-
         items: list[dict] = []
         if config.library_ids:
             # Emby only accepts one ParentId per request. Query every selected
@@ -295,69 +282,55 @@ class EmbyService:
             seen_ids: set[str] = set()
             for library_id in dict.fromkeys(config.library_ids):
                 library_params = {**params, "ParentId": library_id}
-                for item in await search_pages(library_params):
+                for item in await self._item_pages(client, library_params):
                     item_id = str(item.get("Id") or "")
                     if item_id and item_id not in seen_ids:
                         seen_ids.add(item_id)
                         items.append(item)
         else:
-            items = await search_pages(params)
+            items = await self._item_pages(client, params)
         # name is converted to a bounded single-line value.
         logger.info("Emby 搜索 '%s' 找到 %d 个结果", safe_log_value(name), len(items))
 
+        ranked: dict[int, list[EmbySeriesMatch]] = {}
         for item in items:
-            provider_ids = item.get("ProviderIds", {})
-            item_name = item.get("Name", "")
+            provider = item.get("ProviderIds") or {}
+            remote_id = provider.get("Tmdb")
+            item_name = item.get("Name") or ""
+            if tmdb_id and remote_id:
+                if str(remote_id) != str(tmdb_id):
+                    continue
+                rank = 0
+            elif item_name.casefold() == name.casefold():
+                rank = 1
+            elif item_name and (name.casefold() in item_name.casefold() or item_name.casefold() in name.casefold()):
+                rank = 2
+            else:
+                continue
+            ranked.setdefault(rank, []).append(EmbySeriesMatch(
+                id=item["Id"], name=item_name, year=item.get("ProductionYear"),
+                path=item.get("Path"), tmdb_id=int(remote_id) if remote_id else None,
+            ))
+        return ranked[min(ranked)] if ranked else []
 
-            # 优先匹配 TMDB ID
-            if tmdb_id and str(provider_ids.get("Tmdb")) == str(tmdb_id):
-                logger.info(f"Emby 匹配到剧集 (TMDB ID): {item_name}")
-                return EmbySeriesMatch(
-                    id=item["Id"],
-                    name=item_name,
-                    year=item.get("ProductionYear"),
-                    path=item.get("Path"),
-                    tmdb_id=tmdb_id,
-                )
+    @staticmethod
+    async def _item_pages(client, query: dict) -> list[dict]:
+        found = []
+        while True:
+            page_params = {**query, "StartIndex": str(len(found))} if found else query
+            resp = await client.get("/Items", params=page_params)
+            resp.raise_for_status()
+            page = resp.json()
+            entries = page.get("Items", [])
+            if not entries:
+                break
+            if found and len(entries) <= len(found) and entries == found[-len(entries):]:
+                raise ValueError("Emby 未推进搜索分页")
+            found.extend(entries)
+            if len(found) >= page.get("TotalRecordCount", len(found)):
+                break
+        return found
 
-        # 第二轮：名称精确匹配
-        if tmdb_id:
-            items = [item for item in items if not item.get("ProviderIds", {}).get("Tmdb")
-                     or str(item["ProviderIds"]["Tmdb"]) == str(tmdb_id)]
-        for item in items:
-            provider_ids = item.get("ProviderIds", {})
-            item_name = item.get("Name", "")
-
-            if item_name.lower() == name.lower():
-                tmdb_str = provider_ids.get("Tmdb")
-                logger.info(f"Emby 匹配到剧集 (名称): {item_name}")
-                return EmbySeriesMatch(
-                    id=item["Id"],
-                    name=item_name,
-                    year=item.get("ProductionYear"),
-                    path=item.get("Path"),
-                    tmdb_id=int(tmdb_str) if tmdb_str else None,
-                )
-
-        # 第三轮：名称包含匹配
-        for item in items:
-            provider_ids = item.get("ProviderIds", {})
-            item_name = item.get("Name", "")
-
-            if name.lower() in item_name.lower() or item_name.lower() in name.lower():
-                tmdb_str = provider_ids.get("Tmdb")
-                logger.info(f"Emby 匹配到剧集 (模糊): {item_name}")
-                return EmbySeriesMatch(
-                    id=item["Id"],
-                    name=item_name,
-                    year=item.get("ProductionYear"),
-                    path=item.get("Path"),
-                    tmdb_id=int(tmdb_str) if tmdb_str else None,
-                )
-
-        # name is converted to a bounded single-line value.
-        logger.info("Emby 未找到匹配的剧集: %s", safe_log_value(name))
-        return None
 
     async def _check_episode(
         self,
@@ -373,11 +346,7 @@ class EmbyService:
             "Recursive": "true",
             "Fields": "Path",
         }
-        resp = await client.get("/Items", params=params)
-        resp.raise_for_status()
-        data = resp.json()
-
-        items = data.get("Items", [])
+        items = await self._item_pages(client, params)
         # series_id is converted to a bounded single-line value.
         logger.info(
             "Emby 剧集 %s 共有 %d 集",

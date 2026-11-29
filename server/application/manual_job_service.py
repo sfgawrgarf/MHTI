@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
-from server.common.path_security import PathSecurityError, validate_media_path
+from server.common.path_security import PathSecurityError, validate_media_path, validate_scrape_source
 from server.infrastructure.db import DATABASE_PATH
 from server.infrastructure.repositories.manual_job_repository import ManualJobRepository
 from server.models.file import ScannedFile
@@ -131,7 +131,8 @@ class ManualJobService:
                 "scan_path": (
                     job.scan_path
                     if job.scan_locator and job.scan_locator.provider == StorageProvider.P115
-                    else str(validate_media_path(job.scan_path))
+                    else str(validate_scrape_source(job.scan_path, _link_mode_to_organize_mode(job.link_mode)))
+                    if Path(job.scan_path).is_file() else str(validate_media_path(job.scan_path))
                 ),
                 "target_folder": (
                     job.target_folder
@@ -158,7 +159,7 @@ class ManualJobService:
             seen = set()
             cloud = job.scan_locator is not None and job.scan_locator.provider == StorageProvider.P115
             for item in job.selected_files:
-                path = posixpath.normpath(item.path) if cloud else str(validate_media_path(item.path, must_exist=True, require_file=True))
+                path = posixpath.normpath(item.path) if cloud else str(validate_scrape_source(item.path, _link_mode_to_organize_mode(job.link_mode), must_exist=True, require_file=True))
                 root = posixpath.normpath(job.scan_path) if cloud else str(Path(job.scan_path))
                 if (not path.startswith(root.rstrip("/") + "/") if cloud else not Path(path).is_relative_to(Path(root))):
                     raise PathSecurityError("所选文件必须位于扫描目录内")
@@ -221,18 +222,18 @@ class ManualJobService:
         await self._ensure_db()
         await self._repo.refresh_progress(job_id)
 
-    async def _record_skipped_file(self, job_id: int, file_path: str) -> bool:
+    async def _record_skipped_file(self, job_id: int, file_path: str, *, error: str | None = None) -> bool:
         """Persist a searchable reason for dispatch skips, including resumed scans."""
         from server.application.history_service import HistoryService
         from server.models.history import HistoryRecordCreate, TaskSource, TaskStatus
 
         try:
             await HistoryService(db_path=self.db_path).create_record(HistoryRecordCreate(
-                task_name=f"跳过：{Path(file_path).name}", folder_path=file_path,
-                status=TaskStatus.SKIPPED, source=TaskSource.MANUAL,
-                total_files=1, success_count=0, failed_count=0, duration_seconds=0,
-                error_message=_SKIP_REASON, manual_job_id=job_id,
-                conflict_data={"skip_reason": "automatic_duplicate"},
+                task_name=f"{'失败' if error else '跳过'}：{Path(file_path).name}", folder_path=file_path,
+                status=TaskStatus.FAILED if error else TaskStatus.SKIPPED, source=TaskSource.MANUAL,
+                total_files=1, success_count=0, failed_count=int(bool(error)), duration_seconds=0,
+                error_message=error or _SKIP_REASON, manual_job_id=job_id,
+                conflict_data={} if error else {"skip_reason": "automatic_duplicate"},
             ))
         except Exception:
             logger.exception("手动任务 #%s 跳过记录写入失败", job_id)
@@ -522,11 +523,20 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
                     await config_service.get_organize_config()
                 )
 
+        missing = {}
         if job.selected_files is not None:
             scan_result = list(job.selected_files)
             if not is_p115_source:
-                scan_result = [item.model_copy(update={"size": validate_media_path(item.path, must_exist=True, require_file=True).stat().st_size})
-                               for item in scan_result]
+                available = []
+                for item in scan_result:
+                    try:
+                        path = validate_media_path(item.path, must_exist=True, require_file=True)
+                        available.append(item.model_copy(update={"size": path.stat().st_size}))
+                    except (PathSecurityError, OSError) as exc:
+                        missing[item.path] = str(exc)
+                scan_result = available
+        elif is_p115_source and not job.scan_locator.is_dir:
+            scan_result = [await file_service.get_115_file(job.scan_locator)]
         elif is_p115_source:
             scan_result = await file_service.scan_folder_async(
                 job.scan_locator.path or job.scan_path,
@@ -561,7 +571,10 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
         files = [f.path for f in scan_result]
 
         processed_paths = await service._repo.get_dispatched_paths(job_id)
-        total_count = max(job.total_count, len(set(files) | processed_paths))
+        for path, reason in missing.items():
+            if path not in processed_paths and await service._record_skipped_file(job_id, path, error=reason):
+                processed_paths.add(path)
+        total_count = max(job.total_count, len(set(files) | processed_paths | missing.keys()))
         await service.update_job_status(job_id, ManualJobStatus.RUNNING, total_count=total_count)
 
         if not files:

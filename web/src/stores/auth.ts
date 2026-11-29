@@ -168,7 +168,7 @@ export const useAuthStore = defineStore('auth', () => {
       if (refreshed) {
         return checkAuth(false)
       }
-      if (status !== 401) {
+      if (status !== 401 || (allowRefresh && getRefreshToken())) {
         // A service/network error does not invalidate stored credentials.
         isAuthenticated.value = false
         isReady.value = true

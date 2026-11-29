@@ -4,6 +4,9 @@
 """
 
 import asyncio
+from weakref import WeakValueDictionary
+
+from server.infrastructure import file_journal
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +14,7 @@ from server.models.storage import StorageLocator
 from server.domain.system.config_service import ConfigService
 
 DIRECTORY_PAGE_SIZE = 100
+_copy_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
 
 
 class P115StorageProvider:
@@ -59,7 +63,7 @@ class P115StorageProvider:
     @staticmethod
     def _ensure_operation_succeeded(response: Any, operation: str) -> None:
         """Treat an explicit ``state: false`` response as an operation failure."""
-        if isinstance(response, dict) and response.get("state") is False:
+        if isinstance(response, dict) and response.get("state", True) == 0:
             message = response.get("message") or response.get("msg") or "未知原因"
             raise ValueError(f"115 {operation}失败: {message}")
 
@@ -76,7 +80,7 @@ class P115StorageProvider:
         注意：``fs_mkdir`` 对已存在目录返回 ``state:False`` 且不含 id，必须
         用 ``fs_files`` 查询该层目录的真实 id，否则后续文件会被移到错误目录。
         """
-        base_id = locator.file_id or locator.parent_id
+        base_id = locator.file_id
         if not base_id:
             raise ValueError("115 输出目录缺少 file_id")
 
@@ -140,36 +144,72 @@ class P115StorageProvider:
         original_parent_id = locator.parent_id
         original_name = Path(locator.path).name
 
-        # 1. 先移动，再改名。这样改名失败时可以把文件可靠地移回原目录。
+        if not target_name or target_name == original_name:
+            response = await client.fs_move(file_id, pid=target_parent_id, async_=True)
+            self._ensure_operation_succeeded(response, "文件移动")
+            return response
+
+        if not original_parent_id:
+            from server.domain.integration.p115_service import P115Service
+            original_parent_id = await P115Service(self._config_service).resolve_directory_id_by_path(
+                str(Path(locator.path).parent))
+        intent = file_journal.new_record("cloud_move", account=str(getattr(client, "user_id", "")),
+                                         file_id=file_id, original_parent=str(original_parent_id),
+                                         original_name=original_name, target_parent=str(target_parent_id),
+                                         target_name=target_name)
         try:
             move_response = await client.fs_move(file_id, pid=target_parent_id, async_=True)
-            self._ensure_operation_succeeded(move_response, "文件移动")
-        except Exception as exc:
-            raise ValueError(f"115 文件移动失败: {file_id} -> {target_parent_id}") from exc
-
-        if target_name and target_name != original_name:
             try:
-                rename_response = await client.fs_rename((file_id, target_name), async_=True)
+                self._ensure_operation_succeeded(move_response, "文件移动")
+            except ValueError:
+                file_journal.forget(intent)
+                raise
+            intent["phase"] = "moved"
+            file_journal.save(intent)
+            rename_response = await client.fs_rename((file_id, target_name), async_=True)
+            try:
                 self._ensure_operation_succeeded(rename_response, "文件改名")
-            except Exception as exc:
-                if original_parent_id:
-                    try:
-                        rollback = await client.fs_move(
-                            file_id,
-                            pid=original_parent_id,
-                            async_=True,
-                        )
-                        self._ensure_operation_succeeded(rollback, "文件回滚")
-                    except Exception as rollback_exc:
-                        raise ValueError(
-                            f"115 文件改名失败且无法移回原目录: {target_name}"
-                        ) from rollback_exc
-                    raise ValueError(
-                        f"115 文件改名失败，已移回原目录: {target_name}"
-                    ) from exc
-                raise ValueError(f"115 文件改名失败: {target_name}") from exc
-
+            except ValueError as exc:
+                # A definite rejection did not change the name.
+                rollback = await client.fs_move(file_id, pid=original_parent_id, async_=True)
+                self._ensure_operation_succeeded(rollback, "文件回滚")
+                file_journal.forget(intent)
+                raise ValueError(f"115 文件改名失败，已移回原目录: {target_name}") from exc
+        except asyncio.CancelledError:
+            try:
+                await self.restore_interrupted_move(intent, client)
+            except Exception:
+                # Keep the receipt when the provider cannot confirm the outcome.
+                pass
+            raise
+        file_journal.forget(intent)
         return move_response
+
+    async def restore_interrupted_move(self, intent, client=None):
+        """Reconcile both remote calls by file ID before removing their receipt."""
+        if client is None:
+            client, _ = await self._get_client()
+        if str(getattr(client, "user_id", "")) != intent["account"]:
+            raise ValueError("115 账号已变化，保留该账号的移动恢复记录")
+        fid = intent["file_id"]
+        async def current_name(parent):
+            rows = await self._list_directory_rows(client, parent)
+            return next((row.get("n") or row.get("name") for row in rows if str(row.get("fid")) == fid), None)
+
+        name = await current_name(intent["target_parent"])
+        if name is None:
+            if await current_name(intent["original_parent"]) != intent["original_name"]:
+                raise ValueError("无法确认 115 文件当前位置")
+        else:
+            if name != intent["original_name"]:
+                if name != intent["target_name"]:
+                    raise ValueError("115 文件已由其他操作改名，保留当前位置")
+                response = await client.fs_rename((fid, intent["original_name"]), async_=True)
+                self._ensure_operation_succeeded(response, "恢复原名")
+            if intent["target_parent"] != intent["original_parent"]:
+                response = await client.fs_move(fid, pid=intent["original_parent"], async_=True)
+                self._ensure_operation_succeeded(response, "恢复原目录")
+        file_journal.forget(intent)
 
     async def copy(
         self,
@@ -189,20 +229,45 @@ class P115StorageProvider:
             raise ValueError("115 源文件缺少 file_id")
 
         client, _ = await self._get_client()
+        key = (str(getattr(client, "user_id", "")), str(locator.file_id), str(target_parent_id), target_name)
+        lock = _copy_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await self._copy_and_name(client, locator, target_name, target_parent_id, key)
+
+    async def _copy_and_name(self, client, locator, target_name, target_parent_id, key):
         file_id = locator.file_id
         source_name = Path(locator.path).name
 
         # 1. 记录目标目录已有文件，复制到目标目录（保持原名）
-        before_ids = await self._find_file_ids_in_dir(client, target_parent_id, source_name)
-        try:
-            resp = await client.fs_copy(file_id, pid=target_parent_id, async_=True)
-            self._ensure_operation_succeeded(resp, "文件复制")
-        except Exception as exc:
-            raise ValueError(f"115 文件复制失败: {file_id} -> {target_parent_id}") from exc
-
-        # 2. fs_copy 通常不返回新文件 id；用复制前后的 fid 差集定位新副本，
-        # 避免把同名旧文件误改名。
-        new_id = self._extract_response_id(resp).get("id")
+        pending = next((row for row in file_journal.read_records()
+                        if row["kind"] == "cloud_copy_pending" and row.get("key") == list(key)), None)
+        resp = {}
+        if pending is None:
+            before_ids = await self._find_file_ids_in_dir(client, target_parent_id, source_name)
+            pending = file_journal.new_record('cloud_copy_pending', key=key, before_ids=sorted(before_ids))
+            try:
+                resp = await client.fs_copy(file_id, pid=target_parent_id, async_=True)
+            except Exception as exc:
+                raise ValueError("115 复制结果未知，请核对目标目录后重试") from exc
+            try:
+                self._ensure_operation_succeeded(resp, "文件复制")
+            except ValueError:
+                file_journal.forget(pending)
+                raise
+            new_id = self._extract_response_id(resp).get("id")
+        else:
+            before_ids = set(pending["before_ids"])
+            new_id = pending.get("copy_id")
+            if new_id:
+                rows = await self._list_directory_rows(client, target_parent_id)
+                name = next((row.get("n") or row.get("name") for row in rows
+                             if str(row.get("fid")) == new_id), None)
+                if name == target_name:
+                    file_journal.forget(pending)
+                    return {"file_id": new_id}
+                if name != source_name:
+                    raise ValueError("115 待改名副本位置或名称已变化，保留文件")
+        # On retry reconcile the previous write; never issue a second fs_copy.
         if not new_id or new_id == file_id:
             new_id = None
             for attempt in range(3):
@@ -227,6 +292,8 @@ class P115StorageProvider:
         if not new_id:
             raise ValueError("115 复制成功但无法定位新文件")
 
+        pending["copy_id"] = str(new_id)
+        file_journal.save(pending)
         # 3. 改名为目标名
         if target_name and target_name != source_name:
             try:
@@ -235,6 +302,7 @@ class P115StorageProvider:
             except Exception as exc:
                 raise ValueError(f"115 复制后改名失败: {target_name}") from exc
 
+        file_journal.forget(pending)
         if isinstance(resp, dict):
             return {**resp, "file_id": str(new_id)}
         return {"response": resp, "file_id": str(new_id)}

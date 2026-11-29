@@ -75,6 +75,14 @@ def _sanitize_path(path_str: str) -> Path:
         raise InvalidFolderError(path_str, reason=str(exc)) from exc
 
 
+def is_internal_video_path(path: Path) -> bool:
+    """Exclude private media entries created during publication and recovery."""
+    import re
+    return bool(re.search(r"\.mhti-rescrape-[a-f0-9]{32}$", path.stem)) or any(
+        part.startswith((".mhti-publish-", ".mhti-move-")) for part in path.parts
+    )
+
+
 class FileService:
     """Service for scanning folders and discovering video files."""
 
@@ -160,6 +168,21 @@ class FileService:
             )
         return [self._p115_entry_to_scanned_file(entry) for entry in entries]
 
+    async def get_115_file(self, locator: StorageLocator) -> ScannedFile:
+        """Read the selected entry, retaining its real size for organize filters."""
+        svc = self._get_115_service()
+        parent = str(Path(locator.path).parent)
+        page = 1
+        while True:
+            result = await svc.browse(path=parent, file_id=locator.parent_id, page=page, page_size=100)
+            entries = result.get("entries", [])
+            for entry in entries:
+                if str(entry.get("file_id")) == str(locator.file_id) and not entry.get("is_dir"):
+                    return self._p115_entry_to_scanned_file(entry)
+            if len(entries) < 100 or page * 100 >= result.get("total", page * 100 + 1):
+                raise InvalidFolderError(locator.path, reason="所选 115 文件已移动或不存在")
+            page += 1
+
     async def scan_folder_async(
         self,
         folder_path: str,
@@ -215,7 +238,7 @@ class FileService:
 
         for item in folder.rglob("*"):
             check_file_cancelled()
-            if item.is_file() and item.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS:
+            if item.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS and not is_internal_video_path(item) and item.is_file():
                 if len(video_files) >= MAX_DISCOVERED_FILES:
                     raise InvalidFolderError(
                         str(folder),

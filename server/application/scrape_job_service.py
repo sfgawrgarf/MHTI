@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
-from server.common.path_security import PathSecurityError, validate_media_path
+from server.common.path_security import PathSecurityError, validate_media_path, validate_scrape_source
 from server.infrastructure.db import DATABASE_PATH
 from server.infrastructure.repositories.scrape_job_repository import ScrapeJobRepository
 from server.models.manual_job import ManualJobAdvancedSettings
@@ -32,13 +32,15 @@ from server.application.media_identity_service import MediaIdentityService
 logger = logging.getLogger(__name__)
 
 
-def _has_surviving_output(paths: list[str]) -> bool:
-    for path in paths:
+def _has_surviving_output(paths: list[tuple[str, str]]) -> bool:
+    from server.infrastructure.file_journal import signature
+    for path, expected in paths:
         try:
             validate_media_path(path, must_exist=True, require_file=True)
         except (PathSecurityError, OSError):
             continue
-        return True
+        if json.dumps(signature(Path(path)), sort_keys=True) == expected:
+            return True
     return False
 
 
@@ -232,7 +234,7 @@ class ScrapeJobService:
                 "file_path": (
                     job.file_path
                     if job.file_locator and job.file_locator.provider == StorageProvider.P115
-                    else str(validate_media_path(job.file_path))
+                    else str(validate_scrape_source(job.file_path, job.link_mode))
                 ),
                 "output_dir": (
                     job.output_dir
@@ -270,7 +272,7 @@ class ScrapeJobService:
                         calculate_fingerprint, job.file_path
                     )
                 if await self._repo.has_skipped_history(
-                    job.file_path, file_fingerprint
+                    job.file_path, file_fingerprint, job.file_locator.file_id if job.file_locator else None
                 ):
                     logger.info(f"文件已有用户跳过记录，跳过监控重复任务: {job.file_path}")
                     return None
@@ -856,7 +858,7 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
     scraper = get_scraper_service()
 
     # 计算文件指纹
-    from server.infrastructure.file_journal import signature
+    from server.infrastructure.file_journal import signature, verified_input
     source_signature = signature(Path(job.file_path))
     file_fingerprint = calculate_fingerprint(job.file_path)
 
@@ -983,10 +985,8 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
 
             scrape_call = backed_up_call()
         # 使用超时控制
-        result = await asyncio.wait_for(
-            scrape_call,
-            timeout=timeout_seconds,
-        )
+        with verified_input(job.file_path, source_signature, defer_move=False):
+            result = await asyncio.wait_for(scrape_call, timeout=timeout_seconds)
         file_duration = elapsed_seconds()
 
         if result.status == ScrapeStatus.SUCCESS:
@@ -1021,6 +1021,8 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
                     history_record_id=record_id,
                     source_path=result.file_path or job.file_path,
                     source_signature=source_signature,
+                    target_signature=result._target_signature,
+                    expected_job_id=job.id,
                     target_path=result.dest_path,
                     tmdb_id=result.selected_id,
                     season=result.parsed_season,

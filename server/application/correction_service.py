@@ -67,11 +67,25 @@ async def prepare_correction_backup(job, *, db_path=None) -> Path:
         history, ScrapedFileService(db_path=db_path), ConfigService(db_path=db_path),
         ScrapeJobService(db_path=db_path),
     )
+    record = await history.get_record(job.correction_history_id)
+    if not record:
+        raise ValueError("原始历史记录已不存在")
+    from server.application.history_service import split_record_folder_path
+    from server.application.rescrape_source import RescrapeSource
+    ownership = ScrapedFileService(db_path=db_path)
+    _, output = split_record_folder_path(record.folder_path)
+    if output:
+        if job.file_path != output or Path(output).is_symlink() or not await ownership.can_delete_target(record.id, output):
+            raise ValueError("纠正输入与原记录产物不符")
+    else:
+        legacy = await RescrapeSource(ownership).resolve(record)
+        if legacy.path != job.file_path:
+            raise ValueError("纠正输入与原记录不符")
     listing = await files.list_files(job.correction_history_id, include_shared_metadata=True)
     paths = [job.file_path]
     paths.extend(
         item.path for item in listing.files
-        if item.exists and item.role in {HistoryFileRole.ORGANIZED, HistoryFileRole.METADATA}
+        if item.deletable and item.exists and item.role in {HistoryFileRole.ORGANIZED, HistoryFileRole.METADATA}
     )
     return await run_file_io(_save_snapshot, job.id, job.correction_history_id, paths)
 

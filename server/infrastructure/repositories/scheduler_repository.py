@@ -112,23 +112,27 @@ class SchedulerRepository(BaseRepository):
         self,
         *,
         task_id: str,
-        name: str,
-        folder_path: str,
+        name: str | None,
+        folder_path: str | None,
         cron_expression: str,
         enabled: bool,
         next_run: str | None,
         update_timing: bool = True,
-    ) -> None:
+        previous_timing: tuple | None = None,
+    ) -> bool:
         async with self._connect() as db:
-            await db.execute(
+            cursor = await db.execute(
                 """
                 UPDATE scheduled_tasks
-                SET name = ?, folder_path = ?, cron_expression = ?, enabled = ?, next_run = CASE WHEN ? THEN ? ELSE next_run END
-                WHERE id = ?
+                SET name = COALESCE(?, name), folder_path = COALESCE(?, folder_path),
+                    cron_expression = ?, enabled = ?, next_run = CASE WHEN ? THEN ? ELSE next_run END
+                WHERE id = ? AND (? IS NULL OR (cron_expression = ? AND enabled = ?))
                 """,
-                (name, folder_path, cron_expression, enabled, update_timing, next_run, task_id),
+                (name, folder_path, cron_expression, enabled, update_timing, next_run, task_id,
+                 previous_timing and 1, *(previous_timing or (None, None))),
             )
             await db.commit()
+            return cursor.rowcount == 1
 
     async def delete_task(self, task_id: str) -> bool:
         return await self._execute(

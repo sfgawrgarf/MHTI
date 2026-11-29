@@ -152,7 +152,7 @@ describe('cross-tab refresh', () => {
     if (outcome === 'success') {
       post.mockResolvedValue({ data: { access_token: 'rotated-access', refresh_token: 'rotated-refresh', expires_in: 7200 } })
     } else {
-      post.mockRejectedValue(new Error('refresh rejected'))
+      post.mockRejectedValue({ response: { status: 401 } })
     }
     const deps = {
       expiresAt: ref<number | null>(null), sessionId: ref<string | null>(null),
@@ -222,8 +222,31 @@ describe('cross-tab refresh', () => {
     expect(retryRequest).not.toHaveBeenCalled()
   })
 
+  it('keeps the session and retries after a temporary automatic refresh failure', async () => {
+    vi.useFakeTimers()
+    const { ref } = await import('vue')
+    const { createTokenManager } = await import('../../stores/authTokens')
+    const deps = { expiresAt: ref<number | null>(null), sessionId: ref<string | null>(null),
+      isAuthenticated: ref(true), username: ref<string | null>('admin') }
+    const manager = createTokenManager(deps)
+    try {
+      post.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+        data: { access_token: 'recovered', refresh_token: 'rotated', expires_in: 3600 },
+      })
+      manager.setTokens('valid', 'refresh', 'session', 120)
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(localStorage.getItem('access_token')).toBe('valid')
+      expect(deps.isAuthenticated.value).toBe(true)
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(localStorage.getItem('access_token')).toBe('recovered')
+    } finally {
+      manager.clearTokens()
+      vi.useRealTimers()
+    }
+  })
+
   it('clears unchanged expired credentials when the interceptor refresh fails', async () => {
-    post.mockRejectedValue(new Error('expired'))
+    post.mockRejectedValue({ response: { status: 401 } })
     await import('./client')
     const rejected = responseUse.mock.calls[0]![1]!
     const error = { response: { status: 401 }, config: { authSession: null, url: '/protected', headers: { Authorization: 'Bearer old-access' } } }
