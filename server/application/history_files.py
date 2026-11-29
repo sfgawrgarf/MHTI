@@ -127,6 +127,11 @@ class HistoryFileService:
             (entry for entry in entries if entry.role == HistoryFileRole.ORGANIZED), None
         )
         target_path = target_entry.path if target_entry and target_entry.deletable else None
+        if target_entry and Path(target_entry.path).is_symlink():
+            referent = Path(target_entry.path).resolve()
+            for entry in entries:
+                if entry.role == HistoryFileRole.SOURCE and Path(entry.path) == referent:
+                    entry.requires_product_removal = True
         if target_path:
             try:
                 safe_metadata_root = validate_media_path(metadata_root or str(Path(target_path).parent.parent.parent))
@@ -363,7 +368,9 @@ class HistoryFileService:
         removed_paths: list[str] = []
         product = next((entry.path for entry in listing.files if entry.role == HistoryFileRole.ORGANIZED), None)
 
-        for entry in listing.files:
+        # Remove linked library entries before their referents when both are selected.
+        ordered = sorted(listing.files, key=lambda entry: entry.role == HistoryFileRole.SOURCE)
+        for entry in ordered:
             if entry.role not in roles:
                 continue
             if str(Path(entry.path)) in keep:
@@ -378,6 +385,8 @@ class HistoryFileService:
                 continue
             try:
                 safe_path = validate_media_file_entry(entry.path)
+                if entry.role == HistoryFileRole.SOURCE and product and Path(product).is_symlink() and Path(product).resolve() == safe_path:
+                    raise OSError("媒体库软链接仍引用该源文件，请先删除整理产物")
                 expected_signature = signature(safe_path)
                 if entry.role == HistoryFileRole.SOURCE and not await self._scraped_file_service.can_delete_source(record_id, entry.path):
                     raise OSError("源文件身份已变化，已保留文件")
@@ -409,7 +418,7 @@ class HistoryFileService:
         # 登记行随文件一起清掉：产物或源文件没了，这条「已刮削」记录就不该继续存在，
         # 否则同一个文件再扫到时会被当成已处理而跳过。
         if removed_paths and drop_registrations:
-            await self._scraped_file_service.delete_by_any_paths(removed_paths)
+            await self._scraped_file_service.detach_removed_paths(record_id, removed_paths)
 
         deleted = sum(1 for r in results if r.deleted)
         failed = len(results) - deleted

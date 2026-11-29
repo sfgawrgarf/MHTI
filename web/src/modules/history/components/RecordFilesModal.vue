@@ -74,7 +74,7 @@ const ORGANIZED_ROLES: HistoryFileRole[] = ['organized', 'metadata']
 /** 可删除的文件：源文件 / 产物分别统计，用于判断范围选项是否可用 */
 const deletable = computed(() => files.value.filter((file) => file.deletable))
 const deletableSources = computed(
-  () => deletable.value.filter((file) => file.role === 'source').length
+  () => deletable.value.filter((file) => file.role === 'source' && !file.requires_product_removal).length
 )
 const deletableOrganized = computed(
   () => deletable.value.filter((file) => ORGANIZED_ROLES.includes(file.role)).length
@@ -89,7 +89,7 @@ const visibleFiles = computed(() => {
 })
 
 /** 当前范围下真正会被删掉的文件 */
-const targets = computed(() => visibleFiles.value.filter((file) => file.deletable))
+const targets = computed(() => visibleFiles.value.filter((file) => file.deletable && (scope.value !== 'source' || !file.requires_product_removal)))
 
 function formatSize(bytes: number): string {
   if (!bytes) return '—'
@@ -145,6 +145,9 @@ async function handleDelete() {
 
       <div class="files-body">
         <p class="files-path">{{ record?.folder_path }}</p>
+        <p v-if="files.some(file => file.requires_product_removal)" class="files-warning">
+          媒体库通过软链接引用原片。要删除原片，请先删除整理产物，或选择两者都删。
+        </p>
 
         <NSpin :show="loading">
           <NRadioGroup v-model:value="scope" size="small" :disabled="loading">

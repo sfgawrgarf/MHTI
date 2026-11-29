@@ -184,6 +184,7 @@ class HistoryFileEntry(BaseModel):
     role: HistoryFileRole
     exists: bool
     size: int = 0  # 字节；文件不存在时为 0
+    requires_product_removal: bool = False
     deletable: bool = False  # 是否允许删除（目录、越界路径、不存在的文件都为 False）
     reason: str | None = None  # 不可删除的原因，直接展示给用户
 

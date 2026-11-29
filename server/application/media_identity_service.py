@@ -1,5 +1,6 @@
 """Logical media identity, fingerprinting, and version decisions."""
 
+import json
 import hashlib
 import re
 from pathlib import Path
@@ -67,9 +68,10 @@ class MediaIdentityService:
         season: int,
         episode: int,
         policy: VersionPolicy,
+        source_fingerprint: str | None = None,
     ) -> VersionPreview:
         key = self.identity_key(tmdb_id, season, episode)
-        fingerprint = self.fingerprint(file_path)
+        fingerprint = source_fingerprint or self.fingerprint(file_path)
         score, labels = self.score_quality(file_path)
         async with db_context() as db:
             cursor = await db.execute(
@@ -125,14 +127,19 @@ class MediaIdentityService:
         season: int,
         episode: int,
         title: str | None,
+        source_fingerprint: str | None = None,
+        target_signature: dict | None = None,
     ) -> VersionPreview:
         preview = await self.preview(
             file_path=file_path,
             tmdb_id=tmdb_id,
             season=season,
             episode=episode,
-            policy=VersionPolicy.COEXIST,
+            policy=VersionPolicy.COEXIST, source_fingerprint=source_fingerprint,
         )
+        if source_fingerprint is None and target_path:
+            from server.infrastructure.file_journal import signature
+            target_signature = signature(Path(target_path))
         async with db_context() as db:
             await db.execute(
                 "INSERT INTO media_identities "
@@ -144,11 +151,11 @@ class MediaIdentityService:
             await db.execute(
                 "INSERT INTO media_versions "
                 "(source_fingerprint, identity_key, source_path, target_path, "
-                "quality_score, quality_labels) VALUES (?, ?, ?, ?, ?, ?) "
+                "quality_score, quality_labels, target_signature) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(source_fingerprint) DO UPDATE SET "
                 "identity_key=excluded.identity_key, source_path=excluded.source_path, "
                 "target_path=excluded.target_path, quality_score=excluded.quality_score, "
-                "quality_labels=excluded.quality_labels",
+                "quality_labels=excluded.quality_labels, target_signature=excluded.target_signature",
                 (
                     preview.source_fingerprint,
                     preview.identity_key,
@@ -156,6 +163,7 @@ class MediaIdentityService:
                     target_path,
                     preview.quality_score,
                     ",".join(preview.quality_labels),
+                    json.dumps(target_signature, sort_keys=True) if target_signature else None,
                 ),
             )
             await db.commit()

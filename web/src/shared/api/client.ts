@@ -114,8 +114,9 @@ async function refreshAccessToken(): Promise<AccessTokenRefreshResult | null> {
     console.log('[API] Token 刷新成功，有效期', expires_in, '秒')
     return { accessToken: access_token, expiresIn: expires_in }
   } catch (error) {
-    console.error('[API] Token 刷新失败', error)
-    return null
+    const status = (error as { response?: { status?: number } }).response?.status
+    if (status === 401 || status === 403) return null
+    throw error
   }
 }
 
@@ -146,8 +147,6 @@ async function refreshAcrossTabs(): Promise<AccessTokenRefreshResult | null> {
       }
       return refreshAccessToken()
     })
-  } catch {
-    return null
   } finally {
     clearTimeout(timer)
   }
@@ -181,7 +180,7 @@ api.interceptors.request.use(
     // 检查 token 是否即将过期
     if (isTokenExpiringSoon()) {
       console.log('[API] Token 即将过期，尝试刷新')
-      const refreshed = await refreshStoredAccessToken()
+      const refreshed = await refreshStoredAccessToken().catch(() => null)
       // 刷新失败时使用旧 token 继续，让响应拦截器统一完成登出。
       if (localStorage.getItem(SESSION_ID_KEY) !== session) throw new Error('登录会话已变更，请重新操作')
       config.headers.Authorization = `Bearer ${refreshed?.accessToken || token}`
@@ -248,12 +247,7 @@ api.interceptors.response.use(
           return Promise.reject(error)
         }
       } catch (refreshError) {
-        console.error('[API] 刷新异常', refreshError)
-        if (credentialsChanged()) return Promise.reject(error)
-        clearStoredAuthTokens()
-        if (window.location.pathname !== '/login') {
-          window.location.href = '/login'
-        }
+        console.error('[API] 暂时无法刷新', refreshError)
         return Promise.reject(error)
       }
     }

@@ -675,6 +675,9 @@ async def test_success_rematch_queues_replacement_without_replacing_original(mon
 
     monkeypatch.setattr("server.application.scrape_job_service.ScrapeJobService", lambda: jobs)
 
+    ownership = AsyncMock()
+    ownership.can_delete_target.return_value = True
+    monkeypatch.setattr(history_api, "ScrapedFileService", lambda **_: ownership)
     result = await history_api.rematch_successful_record(
         "history-old",
         history_api.SuccessRematchRequest(tmdb_id=123, season=2, episode=3),

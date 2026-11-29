@@ -188,10 +188,10 @@ class RescrapeSource:
         logger.info("重刮输入让位: %s -> %s", original, staged)
         return replace(input_, path=str(staged), staged_from=str(original), expected_signature=signature(staged))
 
-    async def release(self, input_: RescrapeInput, *, dest_path: str | None, success: bool) -> None:
+    async def release(self, input_: RescrapeInput, *, dest_path: str | None, success: bool, nfo_path: str | None = None) -> None:
         """让位文件收尾：失败改名回原位，成功后删除。"""
         if input_.prior_product is not None:
-            await self.release(input_.prior_product, dest_path=dest_path, success=success)
+            await self.release(input_.prior_product, dest_path=dest_path, success=success, nfo_path=nfo_path)
         if not input_.staged_from:
             return
 
@@ -206,12 +206,14 @@ class RescrapeSource:
             return
 
         # Remove only unchanged episode-specific sidecars after a successful rename.
-        if success and dest_path and Path(dest_path).stem != original.stem and not original.exists():
+        if success and dest_path and Path(dest_path).with_suffix("") != original.with_suffix("") and not original.exists():
             from server.domain.media.file_service import SUPPORTED_VIDEO_EXTENSIONS
             occupied = any(p.stem == original.stem and p.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
                            for p in original.parent.iterdir())
             if not occupied:
                 for sidecar, expected in input_.episode_files.items():
+                    if nfo_path and sidecar.parent == Path(nfo_path).parent and sidecar.stem in {Path(nfo_path).stem, Path(nfo_path).stem + "-thumb"}:
+                        continue
                     with path_operation_lock(sidecar):
                         if signature(sidecar) == expected:
                             validate_media_file_entry(str(sidecar)).unlink()

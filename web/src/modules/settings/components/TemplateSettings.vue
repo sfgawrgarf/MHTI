@@ -47,13 +47,16 @@ const SAMPLE = {
   air_date: '2011-04-17',
 }
 
+let previewGeneration = 0
 const updatePreviews = async () => {
+  const generation = ++previewGeneration
   try {
     const [seriesRes, seasonRes, episodeRes] = await Promise.all([
       configApi.previewTemplate(template.value.series_folder, SAMPLE),
       configApi.previewTemplate(template.value.season_folder, SAMPLE),
       configApi.previewTemplate(template.value.episode_file, SAMPLE),
     ])
+    if (generation !== previewGeneration) return
     previews.value = {
       series_folder: seriesRes.preview,
       season_folder: seasonRes.preview,
@@ -96,6 +99,7 @@ let debounceTimer: ReturnType<typeof setTimeout>
 watch(
   template,
   () => {
+    previewGeneration++
     clearTimeout(debounceTimer)
     debounceTimer = setTimeout(updatePreviews, 500)
   },

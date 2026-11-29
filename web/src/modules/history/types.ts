@@ -172,6 +172,7 @@ export interface HistoryFileEntry {
   size: number
   /** 目录、越界路径、已不存在的文件都为 false */
   deletable: boolean
+  requires_product_removal?: boolean
   /** 不可删除的原因，直接展示给用户 */
   reason: string | null
 }

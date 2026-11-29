@@ -194,15 +194,16 @@ class HistoryScrapeActions:
             await self._release_input(prepared, dest_path=None, success=False)
             raise
 
-        await self._release_input(prepared, dest_path=result.dest_path, success=result.status.value == "success")
+        await self._release_input(prepared, dest_path=result.dest_path, success=result.status.value == "success",
+                                  nfo_path=result.nfo_path)
         return response
 
     async def _release_input(
-        self, prepared: RescrapeInput | None, *, dest_path: str | None, success: bool
+        self, prepared: RescrapeInput | None, *, dest_path: str | None, success: bool, nfo_path: str | None = None
     ) -> None:
         if prepared is None:
             return
-        await self._resolver().release(prepared, dest_path=dest_path, success=success)
+        await self._resolver().release(prepared, dest_path=dest_path, success=success, nfo_path=nfo_path)
 
     async def restore_locators(self, record: HistoryRecord) -> dict:
         """从关联的 scrape_job 恢复 locator，用于重试/处理时定位 115 等云端文件。
@@ -677,7 +678,7 @@ class HistoryScrapeActions:
                     source_path=(
                         registration_source if registration_source is not None else result.file_path
                     ),
-                    target_path=result.dest_path,
+                    target_path=result.dest_path, target_signature=result._target_signature,
                     tmdb_id=result.selected_id,
                     season=result.parsed_season,
                     episode=result.parsed_episode,

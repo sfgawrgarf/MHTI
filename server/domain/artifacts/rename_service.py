@@ -8,6 +8,7 @@ from server.common.path_security import (
     PathSecurityError,
     validate_internal_staging_path,
     validate_media_path,
+    validate_scrape_source,
     validate_output_entry,
 )
 from server.infrastructure.log_security import safe_log_value
@@ -168,8 +169,8 @@ class RenameService:
                         require_file=True,
                     )
             else:
-                source_path = validate_media_path(
-                    request.source_path,
+                source_path = validate_scrape_source(
+                    request.source_path, request.link_mode,
                     must_exist=True,
                     require_file=True,
                 )

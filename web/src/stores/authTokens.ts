@@ -24,6 +24,8 @@ export function createTokenManager(deps: {
   // 刷新定时器
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
 
+  let refreshRetries = 0
+
   // Token 管理
   function getAccessToken(): string | null {
     return localStorage.getItem(ACCESS_TOKEN_KEY)
@@ -49,6 +51,7 @@ export function createTokenManager(deps: {
     deps.sessionId.value = session
 
     // 设置自动刷新
+    refreshRetries = 0
     setupAutoRefresh(expiresIn)
   }
 
@@ -58,6 +61,7 @@ export function createTokenManager(deps: {
     localStorage.setItem(EXPIRES_AT_KEY, expireTime.toString())
     deps.expiresAt.value = expireTime
 
+    refreshRetries = 0
     setupAutoRefresh(expiresIn)
   }
 
@@ -117,7 +121,11 @@ export function createTokenManager(deps: {
       console.log('[Auth] 调用刷新 API')
       const refreshed = await refreshStoredAccessToken()
       if (!refreshed) {
-        throw new Error('刷新响应无效')
+        if (!credentialsUnchanged()) return hasCurrentCredentials()
+        clearTokens()
+        deps.isAuthenticated.value = false
+        deps.username.value = null
+        return false
       }
       // The API layer already stored the rotation. A login/logout may run
       // before this continuation; never reinstall a stale successful result.
@@ -131,9 +139,10 @@ export function createTokenManager(deps: {
       console.log('[Auth] 刷新 API 失败', error)
       // Only the credentials that started this refresh may be logged out.
       if (!credentialsUnchanged()) return hasCurrentCredentials()
-      clearTokens()
-      deps.isAuthenticated.value = false
-      deps.username.value = null
+      if (refreshRetries < 4) {
+        if (refreshTimer) clearTimeout(refreshTimer)
+        refreshTimer = setTimeout(refreshAccessToken, 5000 * 2 ** refreshRetries++)
+      }
       return false
     }
   }

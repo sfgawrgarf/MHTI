@@ -227,7 +227,7 @@ class ManualJobRepository(BaseRepository):
             "SELECT file_path FROM scrape_jobs WHERE source = 'manual' AND source_id = ? "
             "AND replaces_job_id IS NULL AND operation != 'rematch' "
             "UNION SELECT folder_path FROM history_records WHERE manual_job_id = ? "
-            "AND scrape_job_id IS NULL AND status IN ('skipped', 'deleted') "
+            "AND scrape_job_id IS NULL AND status IN ('skipped', 'deleted', 'failed') "
             "UNION SELECT file_path FROM manual_job_outcomes WHERE manual_job_id = ? AND counted = 1",
             (job_id, job_id, job_id),
         )
@@ -380,6 +380,10 @@ class ManualJobRepository(BaseRepository):
             await db.execute(
                 f"DELETE FROM scrape_jobs WHERE source = 'manual' AND source_id IN ({placeholders})",
                 ids,
+            )
+            await db.execute(
+                f"DELETE FROM scraped_files WHERE history_record_id IN "
+                f"(SELECT id FROM history_records WHERE manual_job_id IN ({placeholders}))", ids,
             )
             # 级联删除关联的刮削记录
             await db.execute(

@@ -106,12 +106,14 @@ class OutputWriter:
         try:
             yield plan
         except BaseException:
-            await run_file_io(plan.rollback)
+            if not plan.record.get("cloud_published"):
+                await run_file_io(plan.rollback)
             raise
         plan.record["cloud_published"] = True
         await run_file_io(file_journal.save, plan.record)
         await run_file_io(plan.commit)
-        await run_file_io(plan.cleanup)
+        if file_journal.owner.get() is None:
+            await run_file_io(plan.cleanup)
 
     async def finalize_storage_output(
         self,
@@ -158,7 +160,7 @@ class OutputWriter:
 
             # 输出目录必须有 file_id 才能创建子目录；缺失时按路径解析
             effective_output_locator = output_locator
-            if not (output_locator.file_id or output_locator.parent_id):
+            if not output_locator.file_id:
                 effective_output_locator = await self.resolve_p115_output_locator(output_locator)
 
             relative_dir = Path(preview.dest_folder).relative_to(output_base).as_posix()
@@ -168,7 +170,7 @@ class OutputWriter:
                 raise ValueError("115 输出目录创建失败")
 
             if mode == OrganizeMode.COPY:
-                await provider.copy(file_locator, dest_path.name, target_parent_id)
+                response = await provider.copy(file_locator, dest_path.name, target_parent_id)
             elif mode == OrganizeMode.MOVE:
                 await provider.rename(file_locator, dest_path.name, target_parent_id)
             else:
@@ -177,7 +179,7 @@ class OutputWriter:
             return StorageLocator(
                 provider=StorageProvider.P115,
                 path=str(dest_path).replace("\\", "/"),
-                file_id=file_locator.file_id,
+                file_id=response.get("file_id") if mode == OrganizeMode.COPY and isinstance(response, dict) else file_locator.file_id,
                 parent_id=str(target_parent_id),
                 is_dir=False,
             )

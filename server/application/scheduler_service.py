@@ -170,42 +170,21 @@ class SchedulerService:
 
     async def update_task(self, task_id: str, update: ScheduledTaskUpdate) -> ScheduledTask | None:
         """Update a scheduled task."""
-        task = await self.get_task(task_id)
-        if task is None:
-            return None
-
-        timing_changed = (
-            update.cron_expression is not None and update.cron_expression != task.cron_expression
-            or update.enabled is not None and update.enabled != task.enabled
-        )
-        # Apply updates
         if update.cron_expression is not None and not self._validate_cron(update.cron_expression):
             raise ValueError("无效的 Cron 表达式")
-        if update.name is not None:
-            task.name = update.name
-        if update.folder_path is not None:
-            task.folder_path = update.folder_path
-        if update.cron_expression is not None:
-            task.cron_expression = update.cron_expression
-        if update.enabled is not None:
-            task.enabled = update.enabled
-
-        next_run = task.next_run
-        if timing_changed:
-            next_run = self._calculate_next_run(task.cron_expression) if task.enabled else None
-
-        await self._repo.update_task(
-            task_id=task_id,
-            name=task.name,
-            folder_path=task.folder_path,
-            cron_expression=task.cron_expression,
-            enabled=1 if task.enabled else 0,
-            next_run=next_run.isoformat() if next_run else None,
-            update_timing=timing_changed,
-        )
-
-        task.next_run = next_run
-        return task
+        while (task := await self.get_task(task_id)) is not None:
+            cron = update.cron_expression if update.cron_expression is not None else task.cron_expression
+            enabled = task.enabled if update.enabled is None else update.enabled
+            timing_changed = (cron, enabled) != (task.cron_expression, task.enabled)
+            next_run = self._calculate_next_run(cron) if timing_changed and enabled else None
+            if await self._repo.update_task(
+                task_id=task_id, name=update.name, folder_path=update.folder_path,
+                cron_expression=cron, enabled=enabled, update_timing=timing_changed,
+                next_run=next_run.isoformat() if next_run else None,
+                previous_timing=(task.cron_expression, task.enabled),
+            ):
+                return await self.get_task(task_id)
+        return None
 
     async def delete_task(self, task_id: str) -> bool:
         """Delete a scheduled task."""

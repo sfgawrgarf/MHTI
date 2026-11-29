@@ -165,8 +165,8 @@ async def test_list_files_never_offers_a_directory(env):
 
 
 @pytest.mark.asyncio
-async def test_delete_organized_keeps_source_and_drops_registration(env):
-    """删产物：源文件必须留着，登记行随文件一起清掉（否则再扫到会被当成已处理）。"""
+async def test_delete_organized_keeps_source_and_its_ownership(env):
+    """删除产物后仍可管理原片。"""
     await env["config"].save_organize_config(
         OrganizeConfig(organize_dir=str(env["organize_dir"]))
     )
@@ -180,7 +180,8 @@ async def test_delete_organized_keeps_source_and_drops_registration(env):
     assert response.undoable is False  # 物理删除不可撤销，前端据此不显示撤销
     assert not env["target_file"].exists()
     assert env["source_file"].exists()
-    assert await env["scraped"].list_by_history_record(record.id) == []
+    assert await env["scraped"].can_delete_source(record.id, str(env["source_file"]))
+    assert (await env["scraped"].list_by_history_record(record.id))[0].target_path is None
 
 
 @pytest.mark.asyncio

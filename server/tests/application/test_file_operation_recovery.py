@@ -337,15 +337,21 @@ async def test_metadata_conflict_after_publication_preserves_actual_video_path(t
     def conflict_after_media(self):
         raise FileExistsError(17, 'File exists', str(tmp_path / 'other.nfo'))
 
+    commit = journal.MetadataPlan.commit
     monkeypatch.setattr(journal.MetadataPlan, 'commit', conflict_after_media)
     result = await service.scrape_by_id(ScrapeByIdRequest(
         file_path=str(source), output_dir=str(tmp_path / 'out'), tmdb_id=123,
         season=1, episode=1, link_mode=OrganizeMode.MOVE,
     ))
-    assert result.status == ScrapeStatus.FILE_CONFLICT
+    assert result.status == ScrapeStatus.NFO_FAILED
     assert Path(result.dest_path).read_bytes() == b'video'
     assert result.dest_path != '17'
-    assert not list((tmp_path / 'out').rglob('.mhti-metadata-*'))
+    assert journal.read_records()
+    monkeypatch.setattr(journal.MetadataPlan, "commit", commit)
+    from server.application.file_recovery import reconcile_file_operations
+    await reconcile_file_operations(None)
+    assert not journal.read_records()
+    assert Path(result.dest_path).with_suffix(".nfo").is_file()
 
 
 @pytest.mark.asyncio

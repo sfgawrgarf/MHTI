@@ -904,6 +904,9 @@ async def rematch_successful_record(
     if old_job is None:
         raise HTTPException(status_code=409, detail="原始任务不存在，无法安全纠正")
 
+    ownership = ScrapedFileService(db_path=history_service.db_path)
+    if current_output.is_symlink() or not await ownership.can_delete_target(record.id, str(current_output)):
+        raise HTTPException(status_code=409, detail="当前产物归属已变化，无法纠正")
     correction = await jobs.create_job(
         ScrapeJobCreate(
             file_path=str(current_output),

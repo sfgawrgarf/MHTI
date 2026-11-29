@@ -89,6 +89,21 @@ def validate_media_path(
     return resolved
 
 
+def validate_scrape_source(raw_path: str, mode, *, allow_directory: bool = False, **options) -> Path:
+    resolved = validate_media_path(raw_path, **options)
+    entry = Path(os.path.normpath(raw_path))
+    if mode not in (None, "move") or entry == resolved:
+        return resolved
+    if allow_directory:
+        try:
+            return Path(_DIRECTORY_PATH_ADAPTER.validate_python(resolved))
+        except ValidationError:
+            pass  # A file beneath a symlinked directory is still a valid MOVE source.
+    if resolved != validate_media_path(str(entry.parent)) / entry.name:
+        raise PathSecurityError("移动模式不能将软链接作为输入，请选择原片或复制模式")
+    return resolved
+
+
 def validate_output_entry(path: Path) -> Path:
     """Validate the output namespace while retaining the final directory entry."""
     validate_media_path(str(path))

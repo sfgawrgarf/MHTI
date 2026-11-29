@@ -523,6 +523,7 @@ async def _create_media_identity_tables(db: aiosqlite.Connection) -> None:
             target_path TEXT,
             quality_score INTEGER NOT NULL DEFAULT 0,
             quality_labels TEXT,
+            target_signature TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(identity_key) REFERENCES media_identities(identity_key)
