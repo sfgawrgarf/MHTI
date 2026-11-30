@@ -1,0 +1,64 @@
+name: Sync Docker Hub Overview
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空则自动读取 pyproject.toml）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mhti-dockerhub-overview
+  cancel-in-progress: false
+
+env:
+  DOCKER_REPO: asdfvf2/mhti
+
+jobs:
+  sync-overview:
+    name: 同步 Docker Hub 仓库介绍
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 验证分支与发布授权
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "只能从 main 分支同步 Docker Hub 仓库介绍，当前为 $GITHUB_REF" >&2
+            exit 1
+          fi
+          if [[ "$DOCKERHUB_USERNAME" != "asdfvf2" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "请配置 DOCKERHUB_USERNAME=asdfvf2 和 DOCKERHUB_TOKEN" >&2
+            exit 1
+          fi
+
+      - name: 检出代码
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: 设置 Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: 同步 Docker Hub 仓库介绍
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=(--docker-repo "$DOCKER_REPO" --github-repo "$GITHUB_REPO" --push)
+          if [[ -n "$INPUT_VERSION" ]]; then
+            args+=(--version "$INPUT_VERSION")
+          fi
+          python3 scripts/sync_dockerhub_overview.py "${args[@]}"
