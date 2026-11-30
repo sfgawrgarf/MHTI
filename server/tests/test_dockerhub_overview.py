@@ -20,6 +20,7 @@ def test_render_overview_uses_current_repo_version_and_stays_under_limit():
     notes = _MOD.extract_changelog_section(root, version)
     overview = _MOD.render_overview(version=version, changelog_notes=notes)
 
+    assert len(_MOD.SHORT_DESCRIPTION.encode("utf-8")) <= _MOD.DOCKERHUB_SHORT_MAX_BYTES
     assert len(overview.encode("utf-8")) <= _MOD.DOCKERHUB_MAX_BYTES
     assert f"docker pull asdfvf2/mhti:{version}" in overview
     assert f"image: asdfvf2/mhti:${{MHTI_VERSION:-{version}}}" in overview
