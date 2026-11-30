@@ -66,3 +66,20 @@ def test_render_overview_rejects_invalid_version_or_repo():
         _MOD.render_overview(version="bad-version", changelog_notes="notes")
     with pytest.raises(ValueError):
         _MOD.render_overview(version="2.2.0", changelog_notes="notes", docker_repo="../evil")
+
+
+def test_push_overview_explains_403_insufficient_scope(monkeypatch):
+    def fake_json_request(url, *, method, payload, headers=None, timeout=30.0):
+        if method == "POST":
+            return {"token": "jwt-test-token"}
+        raise RuntimeError('Docker Hub API 请求失败 (403): {"message":"access denied: insufficient scope"}')
+
+    monkeypatch.setattr(_MOD, "_json_request", fake_json_request)
+
+    with pytest.raises(RuntimeError, match="Read, Write, Delete"):
+        _MOD.push_overview(
+            username="asdfvf2",
+            token="rw-only-token",
+            docker_repo="asdfvf2/mhti",
+            full_description="# MHTI v2.2.0",
+        )
