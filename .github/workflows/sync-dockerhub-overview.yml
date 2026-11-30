@@ -28,14 +28,15 @@ jobs:
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_DESCRIPTION_TOKEN: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
             echo "只能从 main 分支同步 Docker Hub 仓库介绍，当前为 $GITHUB_REF" >&2
             exit 1
           fi
-          if [[ "$DOCKERHUB_USERNAME" != "asdfvf2" || -z "$DOCKERHUB_TOKEN" ]]; then
-            echo "请配置 DOCKERHUB_USERNAME=asdfvf2 和 DOCKERHUB_TOKEN" >&2
+          if [[ "$DOCKERHUB_USERNAME" != "asdfvf2" || ( -z "$DOCKERHUB_DESCRIPTION_TOKEN" && -z "$DOCKERHUB_TOKEN" ) ]]; then
+            echo "请配置 DOCKERHUB_USERNAME=asdfvf2 以及具有 Read, Write, Delete 权限的 DOCKERHUB_DESCRIPTION_TOKEN（或 DOCKERHUB_TOKEN）" >&2
             exit 1
           fi
 
@@ -53,6 +54,7 @@ jobs:
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_DESCRIPTION_TOKEN: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
           GITHUB_REPO: ${{ github.repository }}
         run: |

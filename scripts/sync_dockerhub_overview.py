@@ -239,15 +239,24 @@ def push_overview(
     if not jwt_token:
         raise RuntimeError("Docker Hub 登录响应缺少认证令牌")
 
-    _json_request(
-        f"{DOCKERHUB_API_BASE}/repositories/{docker_repo}/",
-        method="PATCH",
-        headers={"Authorization": f"JWT {jwt_token}"},
-        payload={
-            "description": short_description,
-            "full_description": full_description,
-        },
-    )
+    try:
+        _json_request(
+            f"{DOCKERHUB_API_BASE}/repositories/{docker_repo}/",
+            method="PATCH",
+            headers={"Authorization": f"JWT {jwt_token}"},
+            payload={
+                "description": short_description,
+                "full_description": full_description,
+            },
+        )
+    except RuntimeError as exc:
+        if "(403)" in str(exc) and "insufficient scope" in str(exc):
+            raise RuntimeError(
+                "Docker Hub 令牌权限不足（HTTP 403 insufficient scope）："
+                "更新仓库 Overview 需要 Docker Hub 的 Read, Write, Delete 权限令牌"
+                "（可在 GitHub Secrets 配置 DOCKERHUB_DESCRIPTION_TOKEN 或升级 DOCKERHUB_TOKEN 权限）。"
+            ) from exc
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -277,7 +286,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.push:
         username = os.environ.get("DOCKERHUB_USERNAME", "").strip()
-        token = os.environ.get("DOCKERHUB_TOKEN", "").strip()
+        token = (
+            os.environ.get("DOCKERHUB_DESCRIPTION_TOKEN", "").strip()
+            or os.environ.get("DOCKERHUB_TOKEN", "").strip()
+        )
         push_overview(
             username=username,
             token=token,

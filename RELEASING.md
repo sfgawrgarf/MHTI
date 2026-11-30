@@ -90,7 +90,8 @@ git push origin v1.0.0
 | 名称 | 内容 |
 |------|------|
 | `DOCKERHUB_USERNAME` | `asdfvf2` |
-| `DOCKERHUB_TOKEN` | Docker Hub 的 Repo Read & Write 个人访问令牌 |
+| `DOCKERHUB_TOKEN` | Docker Hub 的 Repo Read & Write 个人访问令牌（用于推送镜像） |
+| `DOCKERHUB_DESCRIPTION_TOKEN` | 可选：具有 `Read, Write, Delete` 权限的 Docker Hub 令牌，用于自动同步仓库 Overview（未配置时回退使用 `DOCKERHUB_TOKEN`） |
 
 令牌只保存到 GitHub Secrets，不写入源码或日志。Docker Hub 仓库 `asdfvf2/mhti` 使用 Public 可见性。缺少授权时发布工作流会在推送前失败。
 
