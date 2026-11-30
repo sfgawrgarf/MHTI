@@ -201,8 +201,14 @@ class RenameService:
                         require_file=True,
                     )
             else:
-                source_path = validate_scrape_source(
-                    request.source_path, request.link_mode,
+                validate_scrape_source(
+                    request.source_path,
+                    request.link_mode,
+                    must_exist=True,
+                    require_file=True,
+                )
+                source_path = validate_media_path(
+                    request.source_path,
                     must_exist=True,
                     require_file=True,
                 )
