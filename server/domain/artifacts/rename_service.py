@@ -134,19 +134,30 @@ class RenameService:
     ) -> Path:
         """Resolve the final local destination without publishing the media."""
         preview = self.preview_rename(request, allow_staged_source=allow_staged_source)
-        source_path = Path(preview.source_path)
-        dest_path = Path(preview.dest_path)
-        if not is_p115_virtual_path(str(dest_path)):
-            dest_path = validate_output_entry(dest_path)
-        same_entry = self._is_same_filesystem_entry(source_path, dest_path)
+        if is_p115_virtual_path(preview.dest_path):
+            return Path(preview.dest_path)
+
+        dest_path = validate_output_entry(Path(preview.dest_path))
+        source_path: Path | None = None
+        if not is_p115_virtual_path(preview.source_path):
+            if allow_staged_source:
+                try:
+                    source_path = validate_internal_staging_path(preview.source_path)
+                except PathSecurityError:
+                    source_path = validate_media_path(preview.source_path)
+            else:
+                source_path = validate_media_path(preview.source_path)
+
+        same_entry = (
+            source_path is not None
+            and self._is_same_filesystem_entry(source_path, dest_path)
+        )
         if (
             request.conflict_action == "rename"
             and not same_entry
             and (dest_path.exists() or dest_path.is_symlink())
         ):
-            dest_path = self._next_available_path(dest_path)
-        if not is_p115_virtual_path(str(dest_path)):
-            dest_path = validate_output_entry(dest_path)
+            dest_path = validate_output_entry(self._next_available_path(dest_path))
         return dest_path
 
     def execute_rename(
@@ -271,7 +282,7 @@ class RenameService:
             )
             if target_exists and not same_entry:
                 if request.conflict_action == "rename" and destination_override is None:
-                    dest_path = self._next_available_path(dest_path)
+                    dest_path = validate_output_entry(self._next_available_path(dest_path))
                     logger.info("目标文件已存在，使用重命名目标: %s", safe_log_value(dest_path))
                 elif request.conflict_action == "overwrite":
                     if dest_path.is_dir() and not dest_path.is_symlink():

@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from server.common.exceptions import ConfigurationError, FolderNotFoundError, InvalidFolderError
 from server.common.limits import MAX_DISCOVERED_FILES
 from server.infrastructure.config import DATA_DIR
+from server.infrastructure.log_security import safe_log_value
 from server.models.cloud_115 import (
     Cloud115Account,
     Cloud115AccountInfo,
@@ -607,13 +608,21 @@ class P115Service:
         """Depth-first scan collecting video files and recursing into folders."""
         max_depth = 32
         if depth > max_depth:
-            logger.warning("115 目录递归深度超过上限 (%d)，跳过: %s", max_depth, current_path)
+            logger.warning(
+                "115 目录递归深度超过上限 (%d)，跳过: %s",
+                max_depth,
+                safe_log_value(current_path),
+            )
             return
         if visited_ids is None:
             visited_ids = set()
         dir_key = str(directory_id)
         if dir_key in visited_ids:
-            logger.warning("检测到 115 目录环路 (%s)，跳过: %s", dir_key, current_path)
+            logger.warning(
+                "检测到 115 目录环路 (%s)，跳过: %s",
+                safe_log_value(dir_key),
+                safe_log_value(current_path),
+            )
             return
         visited_ids.add(dir_key)
 
