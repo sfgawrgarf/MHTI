@@ -12,7 +12,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { NButton, NEmpty, NIcon, NList, NListItem, NRadio, NRadioGroup, NSwitch } from 'naive-ui'
 import { AddOutline, FolderOutline, TrashOutline } from '@vicons/ionicons5'
 import { configApi } from '@/shared/api/config'
-import type { WatcherMode } from '@/shared/types/common'
+import type { WatcherConfig, WatcherMode } from '@/shared/types/common'
 import SettingsSection from '@/modules/settings/components/SettingsSection.vue'
 import SettingsField from '@/modules/settings/components/SettingsField.vue'
 import FolderBrowserModal from '@/shared/components/business/FolderBrowserModal.vue'
@@ -44,21 +44,26 @@ watch(hasP115Dir, (val) => {
   if (val && mode.value === 'realtime') mode.value = 'compat'
 })
 
-const load = async () => {
-  const config = await configApi.getWatcherConfig()
+const applyConfig = (config: WatcherConfig) => {
   enabled.value = config.enabled
   mode.value = config.mode
   performanceMode.value = config.performance_mode
-  watchDirs.value = config.watch_dirs
+  watchDirs.value = [...config.watch_dirs]
+}
+
+const load = async () => {
+  const config = await configApi.getWatcherConfig()
+  applyConfig(config)
 }
 
 const save = async () => {
-  await configApi.saveWatcherConfig({
+  const effectiveConfig = await configApi.saveWatcherConfig({
     enabled: enabled.value,
     mode: mode.value,
     performance_mode: performanceMode.value,
     watch_dirs: watchDirs.value,
   })
+  applyConfig(effectiveConfig)
 }
 
 const { loading, saving, loadError, saveError, reload, submit } = useSettingsForm({

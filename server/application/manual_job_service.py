@@ -622,7 +622,20 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
                 source_id=job_id,
                 advanced_settings=child_settings,
             )
-            created = await scrape_service.create_job(job_create)
+            try:
+                created = await scrape_service.create_job(job_create)
+            except (PathSecurityError, ValueError, OSError) as exc:
+                logger.warning(
+                    "手动任务 #%s 投递文件失败，已记录并跳过 %s: %s",
+                    job_id,
+                    file_path,
+                    exc,
+                )
+                if await service._record_skipped_file(
+                    job_id, file_path, error=str(exc)
+                ):
+                    processed_paths.add(file_path)
+                continue
             if created is not None:
                 dispatched_count += 1
                 processed_paths.add(file_path)
@@ -652,7 +665,9 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
                 error_message="用户已取消任务及尚未完成的刮削子任务",
             )
         elif _workers_stopping:
-            await service.update_job_status(job_id, ManualJobStatus.PENDING)
+            current_row = await service._repo.get_job_raw(job_id)
+            if current_row is not None and current_row["dispatched_count"] is None:
+                await service.update_job_status(job_id, ManualJobStatus.PENDING)
         else:
             await service.update_job_status(
                 job_id,
@@ -675,7 +690,7 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
             from server.application.history_service import HistoryService
             from server.models.history import HistoryRecordCreate, TaskStatus, TaskSource, HistoryConflictType
             duration = (datetime.now() - started_at).total_seconds()
-            await HistoryService().create_record(HistoryRecordCreate(
+            await HistoryService(db_path=service.db_path).create_record(HistoryRecordCreate(
                 task_name=f"手动任务 #{job_id} 扫描失败",
                 folder_path=job.scan_path,
                 status=TaskStatus.FAILED,
@@ -705,10 +720,11 @@ async def _execute_job(service: ManualJobService, job_id: int) -> None:
     try:
         await _run_manual_job(service, job_id)
     except asyncio.CancelledError:
-        job = await service.get_job(job_id)
-        if job is not None and job.status == ManualJobStatus.RUNNING:
+        current_row = await service._repo.get_job_raw(job_id)
+        if current_row is not None and current_row["status"] == ManualJobStatus.RUNNING.value:
             if _workers_stopping:
-                await service.update_job_status(job_id, ManualJobStatus.PENDING)
+                if current_row["dispatched_count"] is None:
+                    await service.update_job_status(job_id, ManualJobStatus.PENDING)
             else:
                 await service.update_job_status(
                     job_id,

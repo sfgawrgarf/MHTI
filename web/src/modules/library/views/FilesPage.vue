@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { NButton, NIcon, NPagination, useMessage, type DataTableRowKey } from 'naive-ui'
 import { SwapHorizontalOutline } from '@vicons/ionicons5'
 import type { DirectoryEntry, StorageLocator } from '@/shared/types/common'
+import type { ScannedFile } from '@/modules/library/types'
 import { useDirectoryBrowser } from '@/modules/library/hooks/useDirectoryBrowser'
 import { ManualJobCreateModal } from '@/modules/scrape'
 import EmptyState from '@/shared/components/base/EmptyState.vue'
@@ -57,16 +58,51 @@ const clearSearch = () => {
 const showCreateModal = ref(false)
 const createTaskPath = ref('')
 const createTaskLocator = ref<StorageLocator | null>(null)
+const createTaskSelectedFiles = ref<ScannedFile[]>([])
+
+const toScannedFile = (entry: DirectoryEntry): ScannedFile => {
+  const dotIndex = entry.name.lastIndexOf('.')
+  return {
+    filename: entry.name,
+    path: entry.path,
+    size: entry.size ?? 0,
+    extension: dotIndex > 0 ? entry.name.slice(dotIndex).toLowerCase() : '',
+    mtime: entry.mtime,
+    file_id: entry.file_id ?? null,
+    parent_id: entry.parent_id ?? currentFileId.value ?? null,
+  }
+}
 
 const createTaskForFolder = (entry: DirectoryEntry) => {
   createTaskPath.value = entry.path
-  createTaskLocator.value = buildLocatorFor(entry.path, entry.file_id)
+  createTaskLocator.value = buildLocatorFor(entry.path, entry.file_id, entry.provider)
+  createTaskSelectedFiles.value = []
   showCreateModal.value = true
 }
 
 const createTaskForSelected = () => {
+  const checkedEntries = entries.value.filter((entry) => checkedRowKeys.value.includes(entry.path))
+  if (checkedEntries.length > 0) {
+    const selectedDirs = checkedEntries.filter((entry) => entry.is_dir)
+    const selectedFiles = checkedEntries.filter((entry) => !entry.is_dir)
+    if (selectedDirs.length === 0) {
+      createTaskPath.value = currentPath.value
+      createTaskLocator.value = buildLocatorFor(currentPath.value, currentFileId.value)
+      createTaskSelectedFiles.value = selectedFiles.map(toScannedFile)
+      showCreateModal.value = true
+      return
+    }
+    if (selectedDirs.length === 1 && selectedFiles.length === 0) {
+      createTaskForFolder(selectedDirs[0]!)
+      return
+    }
+    message.warning('一次只能选择单个文件夹或多个文件创建任务')
+    return
+  }
+
   createTaskPath.value = currentPath.value
   createTaskLocator.value = buildLocatorFor(currentPath.value, currentFileId.value)
+  createTaskSelectedFiles.value = []
   showCreateModal.value = true
 }
 
@@ -183,6 +219,7 @@ const goToScanMode = () => {
       v-model:show="showCreateModal"
       :initial-scan-path="createTaskPath"
       :initial-scan-locator="createTaskLocator"
+      :selected-files="createTaskSelectedFiles"
       @success="handleCreateSuccess"
     />
   </div>

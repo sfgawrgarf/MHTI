@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from enum import Enum
+from urllib.parse import quote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 
 class ProxyType(str, Enum):
@@ -14,14 +15,28 @@ class ProxyType(str, Enum):
     SOCKS5 = "socks5"
 
 
+def _validate_proxy_host(value: str) -> str:
+    """Validate proxy host contains no whitespace, control chars, or URL delimiters."""
+    if not value:
+        return value
+    if any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "@/\\?#"
+        for ch in value
+    ):
+        raise ValueError("代理主机名包含非法字符")
+    return value
+
+
 class ProxyConfig(BaseModel):
     """Proxy configuration model."""
 
     type: ProxyType = ProxyType.NONE
     host: str = ""
-    port: int = 0
+    port: int = Field(default=0, ge=0, le=65535)
     username: str | None = None
     password: str | None = None
+
+    _validate_host = field_validator("host")(_validate_proxy_host)
 
     def get_url(self) -> str | None:
         """Get proxy URL for httpx."""
@@ -30,7 +45,9 @@ class ProxyConfig(BaseModel):
 
         auth = ""
         if self.username and self.password:
-            auth = f"{self.username}:{self.password}@"
+            encoded_user = quote(self.username, safe="")
+            encoded_pass = quote(self.password, safe="")
+            auth = f"{encoded_user}:{encoded_pass}@"
 
         if self.type == ProxyType.HTTP:
             return f"http://{auth}{self.host}:{self.port}"
@@ -44,10 +61,12 @@ class ProxyConfigRequest(BaseModel):
 
     type: ProxyType
     host: str = ""
-    port: int = 0
+    port: int = Field(default=0, ge=0, le=65535)
     username: str | None = None
     password: str | None = None
     clear_auth: bool = False
+
+    _validate_host = field_validator("host")(_validate_proxy_host)
 
 
 class ProxyConfigResponse(BaseModel):

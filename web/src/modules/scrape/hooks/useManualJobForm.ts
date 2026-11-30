@@ -125,8 +125,9 @@ export function useManualJobForm(options: {
       })
       options.onSuccess()
       handleClose()
-    } catch (error) {
-      message.error('创建任务失败')
+    } catch (error: unknown) {
+      const err = error as { response?: { data?: { detail?: string } } }
+      message.error(err?.response?.data?.detail || '创建任务失败')
       console.error(error)
     } finally {
       submitting.value = false
@@ -166,9 +167,7 @@ export function useManualJobForm(options: {
       if (options.initialScanPath()) {
         formData.value.scan_path = options.initialScanPath()!
       }
-      if (options.initialScanLocator()) {
-        scanLocator.value = options.initialScanLocator()!
-      }
+      scanLocator.value = options.initialScanLocator() ?? null
     }
   })
 

@@ -130,7 +130,7 @@ const manualCurrentEpisodes = computed(() => {
     </template>
 
     <!-- 多结果选择 - 两步流程 -->
-    <template v-if="record.conflict_type === 'need_selection'">
+    <template v-else-if="record.conflict_type === 'need_selection'">
       <!-- 步骤1: 选择剧集 -->
       <template v-if="step === 1">
         <NSpace justify="space-between" align="center" style="margin-bottom: 12px">

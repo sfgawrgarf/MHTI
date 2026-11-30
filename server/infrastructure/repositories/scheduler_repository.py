@@ -124,12 +124,39 @@ class SchedulerRepository(BaseRepository):
             cursor = await db.execute(
                 """
                 UPDATE scheduled_tasks
-                SET name = COALESCE(?, name), folder_path = COALESCE(?, folder_path),
-                    cron_expression = ?, enabled = ?, next_run = CASE WHEN ? THEN ? ELSE next_run END
+                SET name = COALESCE(?, name),
+                    folder_path = COALESCE(?, folder_path),
+                    cron_expression = ?,
+                    enabled = ?,
+                    next_run = CASE WHEN ? THEN ? ELSE next_run END,
+                    running_for = CASE
+                        WHEN ? AND COALESCE(last_status, '') != 'running' THEN NULL
+                        ELSE running_for
+                    END,
+                    retry_count = CASE
+                        WHEN ? AND COALESCE(last_status, '') != 'running' THEN 0
+                        ELSE retry_count
+                    END,
+                    last_status = CASE
+                        WHEN ? AND COALESCE(last_status, '') != 'running' AND last_status = 'retry' THEN NULL
+                        ELSE last_status
+                    END
                 WHERE id = ? AND (? IS NULL OR (cron_expression = ? AND enabled = ?))
                 """,
-                (name, folder_path, cron_expression, enabled, update_timing, next_run, task_id,
-                 previous_timing and 1, *(previous_timing or (None, None))),
+                (
+                    name,
+                    folder_path,
+                    cron_expression,
+                    enabled,
+                    update_timing,
+                    next_run,
+                    update_timing,
+                    update_timing,
+                    update_timing,
+                    task_id,
+                    previous_timing and 1,
+                    *(previous_timing or (None, None)),
+                ),
             )
             await db.commit()
             return cursor.rowcount == 1

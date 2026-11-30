@@ -78,7 +78,7 @@ const {
     :show="show"
     :mask-closable="false"
     transform-origin="center"
-    @update:show="emit('update:show', $event)"
+    @update:show="(v) => !v && handleClose()"
   >
     <NCard
       class="wizard-modal"
@@ -191,6 +191,7 @@ const {
   <!-- 高级设置弹窗 -->
   <AdvancedSettingsModal
     v-model:show="showAdvancedSettings"
+    :initial-settings="advancedSettings"
     @confirm="handleAdvancedSettingsConfirm"
   />
 </template>

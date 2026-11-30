@@ -91,6 +91,11 @@ const openRescapeModal = (record: HistoryRecord) => {
   showRescapeModal.value = true
 }
 
+const getErrorDetail = (error: unknown, fallback: string) => {
+  const err = error as { response?: { data?: { detail?: string } } }
+  return err?.response?.data?.detail || fallback
+}
+
 /** 重刮：成功记录创建纠正任务，失败记录排队重试 */
 const handleRescape = async (payload: { tmdbId: number; season: number; episode: number }) => {
   const record = rescapeRecord.value
@@ -104,7 +109,7 @@ const handleRescape = async (payload: { tmdbId: number; season: number; episode:
     })
     message.success(result.message || '已加入重刮队列')
   } catch (error) {
-    message.error('重刮失败')
+    message.error(getErrorDetail(error, '重刮失败'))
     console.error(error)
   } finally {
     busyId.value = null
@@ -119,7 +124,7 @@ const handleReorganize = async (record: HistoryRecord) => {
     const result = await historyApi.reorganizeRecord(record.id)
     message.success(result.message || '重新整理完成')
   } catch (error) {
-    message.error('重新整理失败')
+    message.error(getErrorDetail(error, '重新整理失败'))
     console.error(error)
   } finally {
     busyId.value = null
@@ -148,8 +153,10 @@ const onFilesDeleted = (response: HistoryFileDeleteResponse) => {
 
 /** 删除单条记录：成功后给出撤销入口，而不是一句会消失的 toast */
 const handleDeleteRecord = async (record: HistoryRecord) => {
-  await deleteRecord(record)
-  undoMessage.value = `已删除记录 #${record.display_id}`
+  const deleted = await deleteRecord(record)
+  if (deleted) {
+    undoMessage.value = `已删除记录 #${record.display_id}`
+  }
 }
 
 const handleClearRecords = async () => {

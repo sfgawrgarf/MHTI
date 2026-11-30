@@ -324,18 +324,26 @@ class HistoryFileService:
 
     async def _allowed_roots(self, folder_path: str, metadata_dir: str | None = None) -> list[Path]:
         """允许删除的根目录：整理目录、元数据目录，以及记录里两个文件各自所在的目录。"""
+        import os
+
+        def _resolved(raw_path: str) -> Path:
+            try:
+                return validate_media_path(raw_path)
+            except PathSecurityError:
+                return Path(os.path.realpath(raw_path))
+
         roots: list[Path] = []
 
         config = await self._config_service.get_organize_config()
         for raw in (config.organize_dir, config.metadata_dir, metadata_dir):
             if raw:
-                roots.append(Path(raw))
+                roots.append(_resolved(raw))
 
         # 记录指向文件时，父目录即源目录；指向目录时它自己就是源目录
         for raw in split_record_folder_path(folder_path):
             if not raw:
                 continue
-            path = Path(raw)
+            path = _resolved(raw)
             roots.append(path.parent if path.is_file() else path)
 
         return [r for r in roots if str(r) not in ("", ".")]
@@ -418,7 +426,13 @@ class HistoryFileService:
         # 登记行随文件一起清掉：产物或源文件没了，这条「已刮削」记录就不该继续存在，
         # 否则同一个文件再扫到时会被当成已处理而跳过。
         if removed_paths and drop_registrations:
-            await self._scraped_file_service.detach_removed_paths(record_id, removed_paths)
+            detach_paths = list(removed_paths)
+            # MOVE 模式下源文件已搬离磁盘，清理产物时同步清除失效的 source_signature，避免留下孤儿登记行
+            if scope in (_SCOPE_ORGANIZED, _SCOPE_ALL):
+                for entry in listing.files:
+                    if entry.role == HistoryFileRole.SOURCE and not entry.exists and entry.path not in detach_paths:
+                        detach_paths.append(entry.path)
+            await self._scraped_file_service.detach_removed_paths(record_id, detach_paths)
 
         deleted = sum(1 for r in results if r.deleted)
         failed = len(results) - deleted

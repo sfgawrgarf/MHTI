@@ -189,6 +189,7 @@ class HistoryScrapeActions:
                 replace_registration=prepared is not None,
                 registration_source=registration_source,
                 source_signature=prepared.expected_signature if prepared else None,
+                fallback_source_path=(prepared.staged_from or prepared.path) if prepared else None,
             )
         except Exception:
             await self._release_input(prepared, dest_path=None, success=False)
@@ -357,12 +358,17 @@ class HistoryScrapeActions:
             raise HTTPException(status_code=404, detail="记录不存在")
         if record.status == TaskStatus.RUNNING:
             raise HTTPException(status_code=409, detail="该记录已在处理或排队中")
-        locators = await self.restore_locators(record)
-        input_ = await self._resolver().resolve(record, remote=bool(locators.get("file_locator")))
         old_job = (
             await self._scrape_job_service.get_job(record.scrape_job_id)
             if record.scrape_job_id else None
         )
+        correcting = getattr(old_job, "operation", None) == "rematch"
+        locators = await self.restore_locators(record)
+        if correcting:
+            input_path = old_job.file_path
+        else:
+            input_ = await self._resolver().resolve(record, remote=bool(locators.get("file_locator")))
+            input_path = input_.path
         if scrape_request is None:
             files = await self._scraped_file_service.list_by_history_record(record_id)
             tmdb_id = record.tmdb_id or next((item.tmdb_id for item in files if item.tmdb_id), None)
@@ -370,7 +376,7 @@ class HistoryScrapeActions:
             if not tmdb_id or not record.title or record.season_number is None or record.episode_number is None:
                 raise HTTPException(status_code=400, detail="记录缺少已存的标题或季集信息，请改用按 TMDB ID 重刮")
             scrape_request = ScrapeByIdRequest(
-                file_path=input_.path,
+                file_path=input_path,
                 tmdb_id=tmdb_id,
                 season=record.season_number,
                 episode=record.episode_number,
@@ -380,14 +386,13 @@ class HistoryScrapeActions:
                 **locators,
             )
         await self.fill_organize_params(record, scrape_request)
-        correcting = getattr(old_job, "operation", None) == "rematch"
         if correcting:
             from server.models.organize import OrganizeMode
             scrape_request.link_mode = OrganizeMode.COPY
         job = await self._scrape_job_service.create_job(
             ScrapeJobCreate(
-                file_path=input_.path,
-                output_dir=scrape_request.output_dir or str(Path(input_.path).parent),
+                file_path=input_path,
+                output_dir=scrape_request.output_dir or str(Path(input_path).parent),
                 metadata_dir=scrape_request.metadata_dir,
                 link_mode=scrape_request.link_mode,
                 file_locator=locators.get("file_locator"),
@@ -412,6 +417,15 @@ class HistoryScrapeActions:
         )
         if job is None:
             raise HTTPException(status_code=409, detail="该记录或文件已在处理中，请勿重复提交")
+        if correcting and record.scrape_job_id:
+            from server.models.scrape_job import ScrapeJobStatus
+
+            await self._scrape_job_service.update_job(
+                record.scrape_job_id,
+                status=ScrapeJobStatus.REPLACED,
+                finished_at=datetime.now(),
+                replaced_by_job_id=job.id,
+            )
         return {"success": True, "queued": True, "job_id": job.id, "message": "已加入队列，请在记录页查看结果"}
 
     async def execute_scrape_and_update(
@@ -631,6 +645,7 @@ class HistoryScrapeActions:
         replace_registration: bool = False,
         registration_source: str | None = None,
         source_signature: dict | None = None,
+        fallback_source_path: str | None = None,
     ) -> dict:
         """刮削与重新整理共用的收尾：写回状态与元数据、维护手动任务计数。
 
@@ -678,6 +693,7 @@ class HistoryScrapeActions:
                     source_path=(
                         registration_source if registration_source is not None else result.file_path
                     ),
+                    fallback_source_path=fallback_source_path or result.file_path,
                     target_path=result.dest_path, target_signature=result._target_signature,
                     tmdb_id=result.selected_id,
                     season=result.parsed_season,

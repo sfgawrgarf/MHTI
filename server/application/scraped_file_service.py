@@ -72,6 +72,7 @@ class ScrapedFileService:
         replace_existing: bool = False,
         source_signature: dict | None = None,
         expected_job_id: str | None = None,
+        fallback_source_path: str | None = None,
     ) -> None:
         """登记一次成功刮削的产物（按源路径幂等，重复调用只会刷新同一行）。
 
@@ -116,9 +117,15 @@ class ScrapedFileService:
             if updated:
                 return
 
+        effective_source = (
+            (source_path or "").strip()
+            or (fallback_source_path or "").strip()
+            or (target_path or "").strip()
+            or f"history:{history_record_id}"
+        )
         await self._add_record(
             ScrapedFileCreate(
-                source_path=source_path or "",
+                source_path=effective_source,
                 target_path=target_path,
                 file_size=file_size,
                 tmdb_id=tmdb_id,

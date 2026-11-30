@@ -70,6 +70,22 @@ const handleConfirmLocator = (locator: StorageLocator) => {
     emit('update:metadataLocator', locator)
   }
 }
+
+// 手动编辑或清空路径时清除对应 locator，避免残留旧的 115 定位信息
+const handleScanPathInput = (value: string) => {
+  emit('update:scanPath', value)
+  emit('update:scanLocator', null)
+}
+
+const handleTargetFolderInput = (value: string) => {
+  emit('update:targetFolder', value)
+  emit('update:targetLocator', null)
+}
+
+const handleMetadataDirInput = (value: string) => {
+  emit('update:metadataDir', value)
+  emit('update:metadataLocator', null)
+}
 </script>
 
 <template>
@@ -85,7 +101,7 @@ const handleConfirmLocator = (locator: StorageLocator) => {
           :value="props.scanPath"
           :disabled="lockScanPath"
           placeholder="请输入视频目录或文件路径"
-          @update:value="emit('update:scanPath', $event)"
+          @update:value="handleScanPathInput"
         />
         <NButton :disabled="lockScanPath" @click="openBrowser('scan')" aria-label="选择刮削路径">
           <template #icon>
@@ -103,7 +119,7 @@ const handleConfirmLocator = (locator: StorageLocator) => {
         <NInput
           :value="props.targetFolder"
           placeholder="请输入整理结果存放目录"
-          @update:value="emit('update:targetFolder', $event)"
+          @update:value="handleTargetFolderInput"
         />
         <NButton @click="openBrowser('target')" aria-label="选择整理目录">
           <template #icon>
@@ -118,7 +134,7 @@ const handleConfirmLocator = (locator: StorageLocator) => {
         <NInput
           :value="props.metadataDir"
           placeholder="请输入元数据存放目录（可选）"
-          @update:value="emit('update:metadataDir', $event)"
+          @update:value="handleMetadataDirInput"
         />
         <NButton @click="openBrowser('metadata')" aria-label="选择元数据目录">
           <template #icon>

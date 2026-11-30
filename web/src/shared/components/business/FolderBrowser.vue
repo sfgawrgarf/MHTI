@@ -49,8 +49,8 @@ const {
   currentPath,
   parentPath,
   currentProvider,
-  currentFileId,
   enterDirectory,
+  navigateTo,
   goUp,
   refresh,
   buildLocator,
@@ -82,15 +82,6 @@ function goToPath() {
   if (inputPath.value) {
     loadDirectory(inputPath.value, 'local', null)
   }
-}
-
-/** 面包屑跳转：空路径回根，其余按当前 provider 原样加载 */
-function navigateTo(path: string) {
-  if (path === '') {
-    loadDirectory('', 'local', null)
-    return
-  }
-  loadDirectory(path, currentProvider.value, currentFileId.value)
 }
 
 function selectCurrentPath() {

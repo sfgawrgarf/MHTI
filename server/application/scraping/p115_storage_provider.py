@@ -229,8 +229,11 @@ class P115StorageProvider:
             raise ValueError("115 源文件缺少 file_id")
 
         client, _ = await self._get_client()
-        key = (str(getattr(client, "user_id", "")), str(locator.file_id), str(target_parent_id), target_name)
-        lock = _copy_locks.setdefault(key, asyncio.Lock())
+        user_id = str(getattr(client, "user_id", ""))
+        source_name = Path(locator.path).name
+        key = (user_id, str(locator.file_id), str(target_parent_id), target_name)
+        lock_key = (user_id, str(target_parent_id), source_name)
+        lock = _copy_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
             return await self._copy_and_name(client, locator, target_name, target_parent_id, key)
 

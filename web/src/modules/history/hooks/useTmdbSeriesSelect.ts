@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { ref, type Ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { tmdbApi } from '@/shared/api/tmdb'
 import type { TMDBSeries } from '@/shared/types/common'
@@ -22,6 +22,8 @@ export function useTmdbSeriesSelect(
    * 不再用解析值直接提交或覆盖用户选择（解析可能错，比如 OVA 被当成特别篇）。
    */
   parsedSeasonEpisode: () => { season: number; episode: number } | null,
+  /** Emby 处理方式 ref（返回步骤 1 时重置为 force，避免误提交 change） */
+  embyAction?: Ref<'skip' | 'force' | 'change'>,
 ) {
   const message = useMessage()
 
@@ -103,16 +105,23 @@ export function useTmdbSeriesSelect(
   const enterEmbySeasonSelect = async () => {
     const tmdbId = record()?.conflict_data?.tmdb_id as number | null
     if (!tmdbId) {
+      if (embyAction) embyAction.value = 'force'
       message.error('缺少 TMDB ID')
       return
     }
     const series = await loadSeasons(tmdbId, { errorMessage: '加载剧集信息失败' })
-    if (series) embyStep.value = 2
+    if (series) {
+      embyStep.value = 2
+    } else if (embyAction) {
+      embyAction.value = 'force'
+    }
   }
 
   // Emby：返回步骤1
   const goBackToEmbyStep1 = () => {
     embyStep.value = 1
+    if (embyAction) embyAction.value = 'force'
+    selectedTmdbId.value = (record()?.conflict_data?.tmdb_id as number | null) ?? null
     selectedEpisode.value = null
     loadedSeasons.value = []
   }

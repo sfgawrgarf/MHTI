@@ -21,6 +21,9 @@ _MISSING_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("target_locator", "TEXT"),
         ("metadata_locator", "TEXT"),
         ("allow_local_output", "INTEGER DEFAULT 0"),
+        ("dispatched_count", "INTEGER"),
+        ("config_reuse_key", "TEXT"),
+        ("selected_files", "TEXT"),
     ),
     "scheduled_tasks": (
         ("running_for", "TEXT"),
@@ -78,6 +81,9 @@ _MISSING_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("file_action", "TEXT"),
         ("selection_log", "TEXT"),
         ("skip_emby_check", "INTEGER DEFAULT 0"),
+        ("output_committed_at", "TEXT"),
+        ("cleanup_completed_at", "TEXT"),
+        ("cleanup_error", "TEXT"),
     ),
     "watched_folders": (
         ("mode", "TEXT DEFAULT 'realtime'"),

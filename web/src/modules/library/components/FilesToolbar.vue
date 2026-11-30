@@ -44,7 +44,7 @@ const emit = defineEmits<{
       <span v-if="checkedCount > 0" class="selection tabular">
         已选中 {{ checkedCount }} 项
       </span>
-      <NButton type="primary" :disabled="!currentPath" @click="emit('create')">
+      <NButton type="primary" :disabled="!currentPath && checkedCount === 0" @click="emit('create')">
         <template #icon>
           <NIcon :component="AddOutline" :size="16" />
         </template>

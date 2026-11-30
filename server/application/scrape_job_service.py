@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from weakref import WeakKeyDictionary
@@ -130,7 +131,9 @@ async def record_scrape_timeout(
 # 任务队列和并发控制
 _scrape_queue: asyncio.Queue[str] = asyncio.Queue()
 _worker_tasks: list[asyncio.Task] = []
-_semaphore: asyncio.Semaphore | None = None
+_concurrency_conditions: WeakKeyDictionary = WeakKeyDictionary()
+_active_slots: int = 0
+_idle_workers: set[asyncio.Task] = set()
 _current_threads: int = 0
 _initialization_task: asyncio.Task | None = None
 _active_job_tasks: dict[str, asyncio.Task] = {}
@@ -146,6 +149,46 @@ def _get_job_state_lock() -> asyncio.Lock:
         lock = asyncio.Lock()
         _job_state_locks[loop] = lock
     return lock
+
+
+def _get_concurrency_condition() -> asyncio.Condition:
+    """Return a concurrency condition scoped to the current event loop."""
+    loop = asyncio.get_running_loop()
+    cond = _concurrency_conditions.get(loop)
+    if cond is None:
+        cond = asyncio.Condition()
+        _concurrency_conditions[loop] = cond
+    return cond
+
+
+@asynccontextmanager
+async def _acquire_scrape_slot():
+    """Dynamically enforce `_current_threads` across runtime changes."""
+    global _active_slots
+    cond = _get_concurrency_condition()
+    async with cond:
+        await cond.wait_for(
+            lambda: _current_threads <= 0 or _active_slots < _current_threads
+        )
+        _active_slots += 1
+    try:
+        yield
+    finally:
+        async with cond:
+            _active_slots = max(0, _active_slots - 1)
+            cond.notify_all()
+
+
+def _should_retire_worker(task: asyncio.Task | None) -> bool:
+    """Retire excess workers when `scrape_threads` has been lowered."""
+    if task is None or _current_threads <= 0:
+        return False
+    live = [t for t in _worker_tasks if not t.done()]
+    if len(live) <= _current_threads:
+        return False
+    if task in _worker_tasks:
+        _worker_tasks.remove(task)
+    return True
 
 
 def _discard_queued_job_ids(job_ids: set[str]) -> None:
@@ -366,7 +409,7 @@ class ScrapeJobService:
         replacement_history_id: str | None = None,
     ) -> ScrapeJob | None:
         """Queue a fresh job while retaining the original job for audit."""
-        replacement = await self.create_job(
+        return await self.create_job(
             ScrapeJobCreate(
                 file_path=job.file_path,
                 output_dir=job.output_dir,
@@ -392,14 +435,6 @@ class ScrapeJobService:
             ),
             skip_duplicate_check=True,
         )
-        if replacement is not None:
-            await self._repo.update_job(
-                job.id,
-                status=ScrapeJobStatus.REPLACED,
-                finished_at=datetime.now(),
-                replaced_by_job_id=replacement.id,
-            )
-        return replacement
 
     async def prepare_recovery(self) -> list[str]:
         """Reset interrupted work and return the durable pending queue."""
@@ -542,6 +577,7 @@ class ScrapeJobService:
                         history_id,
                         status=TaskStatus.CANCELLED,
                         error_message=message,
+                        expected_job_id=job_id,
                     )
                 except Exception:
                     logger.exception("Unable to finalize cancelled history: %s", history_id)
@@ -642,31 +678,42 @@ class ScrapeJobService:
 
 def _ensure_worker() -> None:
     """确保后台 worker 在运行，并根据配置调整并发数"""
-    global _worker_tasks, _semaphore, _current_threads, _initialization_task
+    global _worker_tasks, _current_threads, _initialization_task
 
     if _workers_stopping:
         return
 
     async def _init_workers():
-        global _semaphore, _current_threads, _worker_tasks, _initialization_task
+        global _current_threads, _worker_tasks, _initialization_task
         from server.domain.system.config_service import ConfigService
 
         try:
             config_service = ConfigService()
             system_config = await config_service.get_system_config()
-            threads = system_config.scrape_threads
+            threads = max(1, int(system_config.scrape_threads))
 
             if _workers_stopping:
                 return
 
-            # 如果并发数变化，重新初始化
+            # 动态更新并发上限，并通过 Condition 通知等待中的 worker
             if threads != _current_threads:
                 _current_threads = threads
-                _semaphore = asyncio.Semaphore(threads)
+                cond = _get_concurrency_condition()
+                async with cond:
+                    cond.notify_all()
                 logger.info(f"刮削并发数设置为: {threads}")
 
             # 清理已完成的 worker
             _worker_tasks = [t for t in _worker_tasks if not t.done()]
+
+            # 降低并发数时，立即回收处于空闲等待状态的冗余 worker
+            while len(_worker_tasks) > threads and _idle_workers:
+                idle_task = next(iter(_idle_workers))
+                _idle_workers.discard(idle_task)
+                if idle_task in _worker_tasks:
+                    _worker_tasks.remove(idle_task)
+                if not idle_task.done():
+                    idle_task.cancel()
 
             # 启动足够的 worker
             while len(_worker_tasks) < threads:
@@ -687,17 +734,25 @@ def _ensure_worker() -> None:
 
 async def _scrape_worker() -> None:
     """后台 worker 处理刮削队列"""
-    global _semaphore
     service = ScrapeJobService()
+    current_task = asyncio.current_task()
 
-    while True:
-        job_id: str | None = None
-        execution_task: asyncio.Task | None = None
-        try:
-            job_id = await _scrape_queue.get()
-            # 使用 Semaphore 控制并发
-            if _semaphore:
-                async with _semaphore:
+    try:
+        while True:
+            if _workers_stopping or _should_retire_worker(current_task):
+                break
+            job_id: str | None = None
+            execution_task: asyncio.Task | None = None
+            try:
+                if current_task is not None:
+                    _idle_workers.add(current_task)
+                try:
+                    job_id = await _scrape_queue.get()
+                finally:
+                    if current_task is not None:
+                        _idle_workers.discard(current_task)
+
+                async with _acquire_scrape_slot():
                     execution_task = asyncio.create_task(
                         _execute_scrape_job(service, job_id)
                     )
@@ -705,27 +760,24 @@ async def _scrape_worker() -> None:
                     result = (await asyncio.gather(
                         execution_task, return_exceptions=True
                     ))[0]
-            else:
-                execution_task = asyncio.create_task(
-                    _execute_scrape_job(service, job_id)
-                )
-                _active_job_tasks[job_id] = execution_task
-                result = (await asyncio.gather(
-                    execution_task, return_exceptions=True
-                ))[0]
-            if isinstance(result, Exception):
-                raise result
-        except asyncio.CancelledError:
-            if execution_task is not None and not execution_task.done():
-                execution_task.cancel()
-                await asyncio.gather(execution_task, return_exceptions=True)
-            break
-        except Exception as e:
-            logger.error(f"Scrape worker error: {e}")
-        finally:
-            if job_id is not None:
-                _active_job_tasks.pop(job_id, None)
-                _scrape_queue.task_done()
+                if isinstance(result, Exception):
+                    raise result
+            except asyncio.CancelledError:
+                if execution_task is not None and not execution_task.done():
+                    execution_task.cancel()
+                    await asyncio.gather(execution_task, return_exceptions=True)
+                break
+            except Exception as e:
+                logger.error(f"Scrape worker error: {e}")
+            finally:
+                if job_id is not None:
+                    _active_job_tasks.pop(job_id, None)
+                    _scrape_queue.task_done()
+    finally:
+        if current_task is not None:
+            _idle_workers.discard(current_task)
+            if current_task in _worker_tasks:
+                _worker_tasks.remove(current_task)
 
 
 async def _run_record_operation(service: ScrapeJobService, job: ScrapeJob) -> None:
@@ -1379,7 +1431,7 @@ async def _execute_scrape_job_body(service: ScrapeJobService, job_id: str) -> No
 
 async def shutdown_workers() -> None:
     """Stop workers and leave interrupted durable work recoverable."""
-    global _worker_tasks, _initialization_task, _semaphore, _current_threads
+    global _worker_tasks, _initialization_task, _active_slots, _current_threads
     global _workers_stopping
 
     _workers_stopping = True
@@ -1405,6 +1457,7 @@ async def shutdown_workers() -> None:
     finally:
         _initialization_task = None
         _worker_tasks = []
+        _idle_workers.clear()
         _active_job_tasks.clear()
         while True:
             try:
@@ -1412,8 +1465,9 @@ async def shutdown_workers() -> None:
             except asyncio.QueueEmpty:
                 break
             _scrape_queue.task_done()
-        _semaphore = None
+        _active_slots = 0
         _current_threads = 0
+        _concurrency_conditions.clear()
         _workers_stopping = False
     logger.info("Scrape workers stopped and queue reset")
 

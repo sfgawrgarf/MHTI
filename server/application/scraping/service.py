@@ -917,11 +917,14 @@ class ScraperService:
                     if plan and nfo_path:
                         result.nfo_path = str(Path(metadata_dir) / Path(nfo_path).relative_to(plan.content))
             elif provider_source:
+                from server.infrastructure import file_journal
+
                 provider = self._get_storage_provider(request.file_locator.provider)
                 with TemporaryDirectory(prefix="mhti-115-download-") as temp_dir:
                     downloaded = await provider.download(request.file_locator, Path(temp_dir))
                     # Only this internal handoff may authorize a temporary source.
-                    await publish_local(str(downloaded), staged=True)
+                    with file_journal.ephemeral_input(True):
+                        await publish_local(str(downloaded), staged=True)
             else:
                 await publish_local(source_path)
         except FileExistsError:

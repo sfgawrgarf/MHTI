@@ -84,14 +84,17 @@ export function useHistoryList() {
   }
 
   // 删除记录
-  const deleteRecord = async (record: HistoryRecord) => {
+  const deleteRecord = async (record: HistoryRecord): Promise<boolean> => {
     try {
       await historyApi.deleteRecord(record.id)
       message.success('记录已删除')
       await loadRecords()
-    } catch (error) {
-      message.error('删除失败')
+      return true
+    } catch (error: unknown) {
+      const err = error as { response?: { data?: { detail?: string } } }
+      message.error(err?.response?.data?.detail || '删除失败')
       console.error(error)
+      return false
     }
   }
 

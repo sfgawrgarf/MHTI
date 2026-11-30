@@ -19,8 +19,8 @@ class ParsedInfo(BaseModel):
 class ParseRequest(BaseModel):
     """Request model for filename parsing."""
 
-    filename: str
-    filepath: str | None = None
+    filename: str = Field(..., max_length=1024)
+    filepath: str | None = Field(default=None, max_length=4096)
 
 
 class BatchParseRequest(BaseModel):

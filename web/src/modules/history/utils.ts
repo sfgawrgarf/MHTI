@@ -127,3 +127,13 @@ export const formatDurationCn = (seconds: number) => {
   if (seconds < 60) return `${seconds.toFixed(1)}秒`
   return `${(seconds / 60).toFixed(1)}分钟`
 }
+
+const NON_RESCRAPABLE_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'running',
+  'pending_action',
+  'replaced',
+])
+
+/** 后端 /retry 拒绝 running / pending_action / replaced，前端同步隐藏重刮入口 */
+export const canRescrapeRecord = (record: Pick<HistoryRecord, 'status'>): boolean =>
+  !NON_RESCRAPABLE_STATUSES.has(record.status)

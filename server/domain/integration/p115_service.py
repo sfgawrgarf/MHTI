@@ -349,7 +349,9 @@ class P115Service:
             expire_timestamp = self._coerce_int(data.get("expire"))
         expire_date = self._pick_first(vip_info, "expire_date")
         if expire_date is None and expire_timestamp:
-            expire_date = datetime.fromtimestamp(expire_timestamp).strftime("%Y-%m-%d")
+            expire_dt = self._format_epoch_datetime(expire_timestamp)
+            if expire_dt is not None:
+                expire_date = expire_dt.strftime("%Y-%m-%d")
         is_forever = bool(vip_info.get("is_forever")) or bool(self._coerce_int(data.get("forever")))
         return Cloud115Membership(
             is_vip=bool(level_name),
@@ -402,10 +404,12 @@ class P115Service:
         )
 
     def _format_epoch_datetime(self, value: Any) -> datetime | None:
-        """把秒级时间戳转成 datetime（115 的 utime 字段）。"""
+        """把秒级或毫秒级时间戳转成 datetime（115 的 utime/expire 字段）。"""
         timestamp = self._coerce_int(value)
         if timestamp is None:
             return None
+        if abs(timestamp) > 10**11:
+            timestamp = timestamp / 1000
         try:
             return datetime.fromtimestamp(timestamp)
         except (OSError, OverflowError, ValueError):
@@ -429,8 +433,10 @@ class P115Service:
             p115_module.P115Client.login_qrcode_token,
             app=normalized_app,
         )
-        token_data = token_response["data"]
-        uid = token_data["uid"]
+        token_data = token_response.get("data") if isinstance(token_response, dict) else None
+        if not isinstance(token_data, dict) or not token_data.get("uid"):
+            raise ConfigurationError("115 二维码令牌返回格式无效，请稍后重试")
+        uid = str(token_data["uid"])
         qrcode_url = token_data.get("qrcode") or f"https://115.com/scan/dg-{uid}"
         payload = {**token_data, "app": normalized_app}
         if not await self.config_service.save_115_qr_if_current(generation, self._qr_payload_key(uid), json.dumps(payload)):
@@ -457,7 +463,8 @@ class P115Service:
             p115_module.P115Client.login_qrcode_scan_status,
             self._build_scan_status_payload(uid, token_payload),
         )
-        raw_status = status_response.get("data", {}).get("status")
+        raw_data = status_response.get("data") if isinstance(status_response, dict) else None
+        raw_status = raw_data.get("status") if isinstance(raw_data, dict) else None
         if raw_status is None:
             # 状态未变化时长轮询会返回空 data（实测挂起约 30s），语义是「仍在
             # 等待扫码」；而令牌过期（约 5 分钟）同样是 data 为空，但外层带上
@@ -594,8 +601,22 @@ class P115Service:
         directory_id: str,
         current_path: str,
         collected: list[dict[str, Any]],
+        visited_ids: set[str] | None = None,
+        depth: int = 0,
     ) -> None:
         """Depth-first scan collecting video files and recursing into folders."""
+        max_depth = 32
+        if depth > max_depth:
+            logger.warning("115 目录递归深度超过上限 (%d)，跳过: %s", max_depth, current_path)
+            return
+        if visited_ids is None:
+            visited_ids = set()
+        dir_key = str(directory_id)
+        if dir_key in visited_ids:
+            logger.warning("检测到 115 目录环路 (%s)，跳过: %s", dir_key, current_path)
+            return
+        visited_ids.add(dir_key)
+
         page_size = 100
         offset = 0
         while True:
@@ -629,12 +650,16 @@ class P115Service:
                     continue
                 entry = self._normalize_browse_entry(row, current_path_resolved)
                 if entry["is_dir"]:
-                    child_id = entry.get("file_id") or "0"
+                    child_id = entry.get("file_id")
+                    if not child_id or str(child_id) == "0" or str(child_id) in visited_ids:
+                        continue
                     await self._scan_recursive(
                         client=client,
-                        directory_id=child_id,
+                        directory_id=str(child_id),
                         current_path=entry["path"],
                         collected=collected,
+                        visited_ids=visited_ids,
+                        depth=depth + 1,
                     )
                 else:
                     if self._is_video_filename(entry.get("name") or ""):
@@ -1229,11 +1254,9 @@ class P115Service:
             return default
 
     def _format_timestamp(self, value: Any) -> str | None:
-        """Convert epoch-second timestamps into ISO strings."""
-        timestamp = self._coerce_int(value)
-        if timestamp is None:
-            return None
-        return datetime.fromtimestamp(timestamp).isoformat()
+        """Convert epoch-second or epoch-millisecond timestamps into ISO strings."""
+        dt = self._format_epoch_datetime(value)
+        return dt.isoformat() if dt is not None else None
 
     def _pick_first(self, payload: dict[str, Any], *keys: str) -> str | None:
         """Return the first non-empty string-like value for the given keys."""

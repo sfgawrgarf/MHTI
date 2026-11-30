@@ -95,6 +95,7 @@ class OutputWriter:
     @asynccontextmanager
     async def cloud_metadata(self, destination: Path, metadata_dir: str | None):
         """Prepare locally and commit only after the provider acknowledges its write."""
+        from server.application.scraping.output_transaction import series_metadata_lock
         from server.infrastructure import file_journal
 
         if not metadata_dir:
@@ -102,18 +103,20 @@ class OutputWriter:
             return
         base = validate_media_path(metadata_dir)
         projected = base / destination.parent.parent.name / destination.parent.name / destination.name
-        plan = await run_file_io(file_journal.MetadataPlan.create, projected, str(base))
-        try:
-            yield plan
-        except BaseException:
-            if not plan.record.get("cloud_published"):
-                await run_file_io(plan.rollback)
-            raise
-        plan.record["cloud_published"] = True
-        await run_file_io(file_journal.save, plan.record)
-        await run_file_io(plan.commit)
-        if file_journal.owner.get() is None:
-            await run_file_io(plan.cleanup)
+        series_key = str(base / destination.parent.parent.name)
+        async with series_metadata_lock(series_key):
+            plan = await run_file_io(file_journal.MetadataPlan.create, projected, str(base))
+            try:
+                yield plan
+            except BaseException:
+                if not plan.record.get("cloud_published"):
+                    await run_file_io(plan.rollback)
+                raise
+            plan.record["cloud_published"] = True
+            await run_file_io(file_journal.save, plan.record)
+            await run_file_io(plan.commit)
+            if file_journal.owner.get() is None:
+                await run_file_io(plan.cleanup)
 
     async def finalize_storage_output(
         self,
@@ -185,7 +188,10 @@ class OutputWriter:
             )
 
         if output_locator.provider == StorageProvider.LOCAL:
+            from server.infrastructure import file_journal
+
             provider = facade._get_storage_provider(StorageProvider.P115)
+            local_mode = OrganizeMode.COPY if mode in (OrganizeMode.SYMLINK, OrganizeMode.HARDLINK) else mode
             with TemporaryDirectory(prefix="mhti-115-download-") as temp_dir:
                 downloaded_path = await provider.download(file_locator, Path(temp_dir))
                 local_request = self.build_rename_request(
@@ -194,15 +200,16 @@ class OutputWriter:
                     season=season,
                     episode=episode,
                     output_dir=output_locator.path,
-                    link_mode=mode,
+                    link_mode=local_mode,
                     year=year,
                     naming_template=naming_template,
                     series=series, season_info=season_info,
                 )
-                rename_result = await run_file_io(facade.rename_service.execute_rename,
-                    local_request,
-                    allow_staged_source=True,
-                )
+                with file_journal.ephemeral_input(True):
+                    rename_result = await run_file_io(facade.rename_service.execute_rename,
+                        local_request,
+                        allow_staged_source=True,
+                    )
                 if not rename_result.success:
                     raise ValueError(rename_result.error or "本地整理失败")
             return StorageLocator(

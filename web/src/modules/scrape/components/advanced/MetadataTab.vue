@@ -29,10 +29,16 @@ const emit = defineEmits<{
   <template v-if="!useGlobal">
     <NForm :model="formData" label-placement="left" label-width="auto" class="settings-form">
       <NFormItem label="刮削标题">
-        <NSwitch v-model:value="formData.scrape_title" />
+        <div class="switch-with-hint">
+          <NSwitch :value="true" disabled />
+          <span class="field-hint">当前版本始终启用，暂不支持关闭</span>
+        </div>
       </NFormItem>
       <NFormItem label="刮削简介">
-        <NSwitch v-model:value="formData.scrape_plot" />
+        <div class="switch-with-hint">
+          <NSwitch :value="true" disabled />
+          <span class="field-hint">当前版本始终启用，暂不支持关闭</span>
+        </div>
       </NFormItem>
       <NFormItem label="生成NFO文件">
         <NSwitch v-model:value="formData.nfo_enabled" />
@@ -49,5 +55,16 @@ const emit = defineEmits<{
 
 .settings-form :deep(.n-form-item) {
   margin-bottom: 16px;
+}
+
+.switch-with-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-hint {
+  font-size: 12px;
+  color: var(--text-3);
 }
 </style>

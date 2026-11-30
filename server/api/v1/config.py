@@ -86,14 +86,36 @@ async def get_proxy_config(
     )
 
 
-async def _proxy_from_request(request: ProxyConfigRequest, service: ConfigService) -> ProxyConfig:
+async def _proxy_from_request(
+    request: ProxyConfigRequest,
+    service: ConfigService,
+    *,
+    require_same_port: bool = False,
+) -> ProxyConfig:
     saved = await service.get_proxy_config()
-    # Never send saved credentials to a different proxy host automatically.
-    preserve = not request.clear_auth and request.host == saved.host and request.type == saved.type
+    # Never send saved credentials to a different proxy host automatically;
+    # proxy testing additionally requires an exact port match.
+    preserve = (
+        not request.clear_auth
+        and request.host == saved.host
+        and request.type == saved.type
+        and (not require_same_port or request.port == saved.port)
+    )
+    username = None if request.clear_auth else (
+        request.username or (saved.username if preserve else None)
+    )
+    preserve_password = preserve and (
+        not request.username or request.username == saved.username
+    )
+    password = None if request.clear_auth else (
+        request.password or (saved.password if preserve_password else None)
+    )
     return ProxyConfig(
-        type=request.type, host=request.host, port=request.port,
-        username=None if request.clear_auth else (request.username or (saved.username if preserve else None)),
-        password=None if request.clear_auth else (request.password or (saved.password if preserve else None)),
+        type=request.type,
+        host=request.host,
+        port=request.port,
+        username=username,
+        password=password,
     )
 
 
@@ -131,7 +153,9 @@ async def test_proxy(
     """Test proxy connection to TMDB."""
     proxy_url = None
     if request is not None:
-        proxy_url = (await _proxy_from_request(request, config_service)).get_url()
+        proxy_url = (
+            await _proxy_from_request(request, config_service, require_same_port=True)
+        ).get_url()
 
     success, message, latency = await tmdb_service.test_proxy(proxy_url)
     return ProxyTestResponse(

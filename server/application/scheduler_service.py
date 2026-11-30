@@ -101,10 +101,15 @@ class SchedulerService:
             scan_locator = StorageLocator(provider=StorageProvider.P115, path=path, file_id=file_id)
         modes = {"copy": LinkMode.COPY, "move": LinkMode.MOVE, "hardlink": LinkMode.HARDLINK, "symlink": LinkMode.SYMLINK}
         local_download = is_cloud and not is_p115_virtual_path(config.organize_dir)
+        requested_mode = modes[config.organize_mode.value]
+        if local_download or (is_cloud and requested_mode in (LinkMode.HARDLINK, LinkMode.SYMLINK)):
+            effective_mode = LinkMode.COPY
+        else:
+            effective_mode = requested_mode
         job = ManualJobCreate(
             scan_path=path, target_folder=config.organize_dir,
             scan_locator=scan_locator, metadata_dir=config.metadata_dir,
-            link_mode=LinkMode.COPY if local_download else modes[config.organize_mode.value],
+            link_mode=effective_mode,
             allow_local_output=local_download,
             delete_empty_parent=config.auto_clean_source,
             schedule_key=f"{claimed['id']}:{claimed['running_for']}",

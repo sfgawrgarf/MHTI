@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import {
   NModal,
   NCard,
@@ -40,6 +40,20 @@ const currentStep = ref(1)
 const tokenInput = ref('')
 const verifying = ref(false)
 const verifyResult = ref<{ success: boolean; message: string } | null>(null)
+let hasEmittedSuccess = false
+let resetTimer: ReturnType<typeof setTimeout> | null = null
+let advanceTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearTimers = () => {
+  if (resetTimer !== null) {
+    clearTimeout(resetTimer)
+    resetTimer = null
+  }
+  if (advanceTimer !== null) {
+    clearTimeout(advanceTimer)
+    advanceTimer = null
+  }
+}
 
 // 步骤配置
 const steps = [
@@ -65,13 +79,18 @@ const resetState = () => {
   tokenInput.value = ''
   verifyResult.value = null
   verifying.value = false
+  hasEmittedSuccess = false
 }
 
 // 关闭弹窗
 const handleClose = () => {
+  clearTimers()
   emit('update:show', false)
   // 延迟重置，避免动画问题
-  setTimeout(resetState, 300)
+  resetTimer = setTimeout(() => {
+    resetTimer = null
+    resetState()
+  }, 300)
 }
 
 // 上一步
@@ -106,10 +125,21 @@ const verifyToken = async () => {
     const response = await configApi.saveApiToken(tokenInput.value.trim())
     if (response.success && response.status?.is_valid) {
       verifyResult.value = { success: true, message: 'Token 验证成功！' }
+      if (!hasEmittedSuccess) {
+        hasEmittedSuccess = true
+        emit('success')
+      }
       // 自动进入下一步
-      setTimeout(() => {
-        currentStep.value = 3
-      }, 800)
+      if (advanceTimer !== null) {
+        clearTimeout(advanceTimer)
+        advanceTimer = null
+      }
+      if (props.show) {
+        advanceTimer = setTimeout(() => {
+          advanceTimer = null
+          currentStep.value = 3
+        }, 800)
+      }
     } else {
       verifyResult.value = {
         success: false,
@@ -134,20 +164,29 @@ const openExternal = (url: string) => {
 
 // 完成设置
 const handleComplete = () => {
-  emit('success')
+  if (!hasEmittedSuccess) {
+    hasEmittedSuccess = true
+    emit('success')
+  }
   handleClose()
 }
 
 // 监听显示状态
 watch(() => props.show, (show) => {
+  clearTimers()
   if (show) {
-    // 如果已配置，直接跳到验证步骤
+    hasEmittedSuccess = false
+    // 如果已配置，直接跳到完成步骤
     if (props.initialStatus?.is_configured && props.initialStatus?.is_valid) {
       currentStep.value = 3
     } else {
       resetState()
     }
   }
+})
+
+onUnmounted(() => {
+  clearTimers()
 })
 </script>
 

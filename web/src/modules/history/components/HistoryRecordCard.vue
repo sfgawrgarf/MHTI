@@ -16,6 +16,7 @@ import RecordActions from '@/modules/history/components/RecordActions.vue'
 import StatusBadge from '@/shared/components/business/StatusBadge.vue'
 import TouchCard from '@/shared/components/base/TouchCard.vue'
 import {
+  canRescrapeRecord,
   episodeLabel,
   formatDuration,
   formatTime,
@@ -97,6 +98,7 @@ const emit = defineEmits<{
           处理
         </NButton>
         <NButton
+          v-if="canRescrapeRecord(record)"
           size="tiny"
           quaternary
           :disabled="busy"

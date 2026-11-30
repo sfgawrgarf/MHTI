@@ -72,7 +72,7 @@ export function buildTabEntries(): MenuEntry[] {
  * 正是命令面板的价值所在。
  */
 export function buildCommandEntries(): MenuEntry[] {
-  return entries((r) => metaOf(r).menu !== false && Boolean(metaOf(r).title), true)
+  return entries((r) => Boolean(metaOf(r).title), true)
 }
 
 /**

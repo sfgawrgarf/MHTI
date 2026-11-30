@@ -101,6 +101,23 @@ def remove_moved_source(source: Path, expected: dict, operation_id: str | None =
         held_dir.rmdir()
 
 
+def _is_case_only_same_entry(source: Path, destination: Path) -> bool:
+    """Detect a case-only rename of the same directory entry on case-insensitive filesystems."""
+    if source == destination or source.name.lower() != destination.name.lower():
+        return False
+    try:
+        if not os.path.samefile(source.parent, destination.parent):
+            return False
+        if not os.path.samefile(source, destination):
+            return False
+        # On a case-sensitive FS, two distinct hardlinks could share dev/ino
+        # and differ only in case; if destination.name already appears in
+        # listdir, it is a separate directory entry rather than a case alias.
+        return destination.name not in os.listdir(source.parent)
+    except OSError:
+        return False
+
+
 def publish_file(source: Path, destination: Path, mode: OrganizeMode | None,
                  *, overwrite: bool = False) -> None:
     check_file_cancelled()
@@ -112,6 +129,27 @@ def publish_file(source: Path, destination: Path, mode: OrganizeMode | None,
         source_signature = receipt['source_signature']
     if source == destination:
         file_journal.prepared(receipt, source)
+        file_journal.published(receipt)
+        file_journal.completed(receipt)
+        return
+    if mode == OrganizeMode.MOVE and _is_case_only_same_entry(source, destination):
+        # On case-insensitive filesystems (e.g. APFS/NTFS/SMB), hardlinking
+        # + replacing + unlinking source would remove the sole directory entry.
+        # Perform a two-step rename in the same directory instead.
+        temp_entry = source.parent / f".mhti-case-{uuid.uuid4().hex}.tmp"
+        with path_operation_lock(source), path_operation_lock(destination):
+            file_journal.check_retry_input(source)
+            os.rename(source, temp_entry)
+            try:
+                os.rename(temp_entry, destination)
+            except BaseException:
+                if temp_entry.exists() or temp_entry.is_symlink():
+                    try:
+                        os.rename(temp_entry, source)
+                    except OSError:
+                        pass
+                raise
+        file_journal.prepared(receipt, destination)
         file_journal.published(receipt)
         file_journal.completed(receipt)
         return

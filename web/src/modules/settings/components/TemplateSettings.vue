@@ -7,7 +7,7 @@
  * 「可用变量」用朴素的两列表格（变量名 + 说明），不再用带边框的 NDescriptions ——
  * 它在这里只是查表，不是需要强调的表单信息。
  */
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NInput } from 'naive-ui'
 import { configApi } from '@/shared/api/config'
 import type { NamingTemplate } from '@/shared/types/common'
@@ -95,7 +95,7 @@ const resetToDefault = async () => {
 }
 
 // 防抖更新预览
-let debounceTimer: ReturnType<typeof setTimeout>
+let debounceTimer: ReturnType<typeof setTimeout> | undefined
 watch(
   template,
   () => {
@@ -107,6 +107,11 @@ watch(
 )
 
 onMounted(reload)
+
+onUnmounted(() => {
+  clearTimeout(debounceTimer)
+  previewGeneration++
+})
 </script>
 
 <template>

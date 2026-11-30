@@ -137,9 +137,17 @@ class MediaIdentityService:
             episode=episode,
             policy=VersionPolicy.COEXIST, source_fingerprint=source_fingerprint,
         )
-        if source_fingerprint is None and target_path:
+        if target_signature is None and target_path:
+            from server.common.path_security import PathSecurityError, validate_media_path
             from server.infrastructure.file_journal import signature
-            target_signature = signature(Path(target_path))
+            from server.models.storage import is_p115_virtual_path
+
+            if not is_p115_virtual_path(target_path):
+                try:
+                    safe_target = validate_media_path(target_path)
+                    target_signature = signature(safe_target)
+                except (PathSecurityError, OSError, ValueError):
+                    target_signature = None
         async with db_context() as db:
             await db.execute(
                 "INSERT INTO media_identities "

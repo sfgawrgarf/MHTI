@@ -23,14 +23,27 @@ class AIUsageMode(str, Enum):
 
 def _validate_base_url(value: str) -> str:
     """Validate an OpenAI-compatible endpoint without restricting local hosts."""
-    parsed = urlsplit(value.strip())
+    cleaned = value.strip()
+    if not cleaned or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
+    ):
+        raise ValueError("AI 服务地址包含非法空白或控制字符")
+    parsed = urlsplit(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("AI 服务地址必须是带主机名的 HTTP(S) URL")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("AI 服务地址不能包含认证信息")
-    if parsed.fragment:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("AI 服务地址端口无效") from exc
+    if port == 0:
+        raise ValueError("AI 服务地址端口无效")
+    if parsed.query or "?" in cleaned:
+        raise ValueError("AI 服务地址不能包含查询参数")
+    if parsed.fragment or "#" in cleaned:
         raise ValueError("AI 服务地址不能包含片段")
-    return value.strip().rstrip("/")
+    return cleaned.rstrip("/")
 
 
 class AIConfig(BaseModel):

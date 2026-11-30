@@ -27,6 +27,8 @@ export function useConflictSubmit(options: {
   embyStep: { value: number }
   fileAction: { value: 'overwrite' | 'skip' | 'rename' }
   embyAction: { value: 'skip' | 'force' | 'change' }
+  /** Emby 冲突上下文（步骤 1 强制继续时沿用原冲突季/集） */
+  embyConflictInfo?: () => { season: number | null; episode: number | null } | null
   /** 提交成功回调（原 emit('success')） */
   onSuccess: () => void
 }) {
@@ -98,8 +100,12 @@ export function useConflictSubmit(options: {
       }
     }
 
-    if (conflictType === 'emby_conflict' && options.embyStep.value === 2) {
-      if (!options.selectedEpisode.value) {
+    if (conflictType === 'emby_conflict') {
+      if (options.embyAction.value === 'change' && options.embyStep.value !== 2) {
+        message.warning('请选择季和集')
+        return
+      }
+      if (options.embyStep.value === 2 && !options.selectedEpisode.value) {
         message.warning('请选择一集')
         return
       }
@@ -107,15 +113,36 @@ export function useConflictSubmit(options: {
 
     loading.value = true
     try {
-      const season = options.selectedSeason.value
-      const episode = options.selectedEpisode.value || 1
+      const conflictInfo = options.embyConflictInfo?.() ?? {
+        season: (record.conflict_data?.season as number | null | undefined) ?? null,
+        episode: (record.conflict_data?.episode as number | null | undefined) ?? null,
+      }
+      let season = options.selectedSeason.value
+      let episode = options.selectedEpisode.value || 1
 
       // Emby 冲突处理
-      let fileActionValue = conflictType === 'file_conflict' ? options.fileAction.value : null
+      let fileActionValue: 'overwrite' | 'skip' | 'rename' | 'force' | null =
+        conflictType === 'file_conflict' ? options.fileAction.value : null
       if (conflictType === 'emby_conflict') {
-        // 步骤2表示选择了更改季/集；此时 season/episode 已是用户所选
-        fileActionValue = options.embyAction.value === 'skip' ? 'skip' : 'overwrite'
+        if (options.embyAction.value === 'skip') {
+          fileActionValue = 'skip'
+        } else if (options.embyAction.value === 'force') {
+          fileActionValue = 'force'
+          if (options.embyStep.value === 1) {
+            season = conflictInfo?.season ?? season
+            episode = conflictInfo?.episode ?? episode
+          }
+        } else {
+          // 步骤2表示选择了更改季/集；此时 season/episode 已是用户所选
+          fileActionValue = null
+        }
       }
+
+      const originalTmdbId = record.conflict_data?.tmdb_id
+      const isRematch =
+        (conflictType === 'need_season_episode' || conflictType === 'emby_conflict') &&
+        options.selectedTmdbId.value != null &&
+        options.selectedTmdbId.value !== originalTmdbId
 
       const response = await historyApi.resolveConflict(record.id, {
         conflict_type: conflictType,
@@ -123,6 +150,7 @@ export function useConflictSubmit(options: {
         season,
         episode,
         file_action: fileActionValue,
+        ...(isRematch ? { resolution_action: 'rematch' as const } : {}),
       })
       message.success(response.message || '处理成功')
       options.onSuccess()
