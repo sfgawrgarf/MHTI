@@ -11,6 +11,7 @@ import MetadataTab from '@/modules/scrape/components/advanced/MetadataTab.vue'
 
 const props = defineProps<{
   show: boolean
+  initialSettings?: ManualJobAdvancedSettings | null
 }>()
 
 const emit = defineEmits<{
@@ -24,8 +25,7 @@ const showMetadataFolderBrowser = ref(false)
 // 默认文件类型白名单
 const defaultExtWhitelist = ['mp4', 'avi', 'rmvb', 'wmv', 'mov', 'mkv', 'webm', 'iso', 'mpg', 'm4v', 'ts', 'flv', 'strm', 'vob', 'm2ts']
 
-// 表单数据
-const formData = ref<AdvancedSettingsForm>({
+const createDefaultFormData = (): AdvancedSettingsForm => ({
   metadata_folder: '',
   delete_metadata_on_fail: false,
   overwrite_video: false,
@@ -50,6 +50,9 @@ const formData = ref<AdvancedSettingsForm>({
   nfo_enabled: true,
 })
 
+// 表单数据
+const formData = ref<AdvancedSettingsForm>(createDefaultFormData())
+
 // 各标签页的全局配置开关
 const useGlobalOrganize = ref(true)
 const useGlobalDownload = ref(true)
@@ -60,8 +63,38 @@ const useGlobalMetadata = ref(true)
 const newExtInput = ref('')
 const newBlacklistInput = ref('')
 
-// 关闭弹窗
+// 从 props.initialSettings 同步（原地 Object.assign 保留子标签页对 formData 的响应引用）
+const syncFromProps = (settings?: ManualJobAdvancedSettings | null) => {
+  const defaults = createDefaultFormData()
+  if (settings) {
+    Object.assign(formData.value, {
+      ...defaults,
+      ...settings,
+      file_ext_whitelist: [...(settings.file_ext_whitelist ?? defaults.file_ext_whitelist)],
+      file_name_blacklist: [...(settings.file_name_blacklist ?? defaults.file_name_blacklist)],
+      file_sanitize_list: [...(settings.file_sanitize_list ?? defaults.file_sanitize_list)],
+      extra_ext_whitelist: [...(settings.extra_ext_whitelist ?? defaults.extra_ext_whitelist)],
+      scrape_title: true,
+      scrape_plot: true,
+    })
+    useGlobalOrganize.value = settings.use_global_organize
+    useGlobalDownload.value = settings.use_global_download
+    useGlobalNaming.value = settings.use_global_naming
+    useGlobalMetadata.value = settings.use_global_metadata
+  } else {
+    Object.assign(formData.value, defaults)
+    useGlobalOrganize.value = true
+    useGlobalDownload.value = true
+    useGlobalNaming.value = true
+    useGlobalMetadata.value = true
+  }
+  newExtInput.value = ''
+  newBlacklistInput.value = ''
+}
+
+// 关闭弹窗（取消或 ESC 时恢复为已保存的 props.initialSettings / 默认值）
 const handleClose = () => {
+  syncFromProps(props.initialSettings)
   emit('update:show', false)
 }
 
@@ -70,12 +103,18 @@ const handleConfirm = () => {
   // 合并分类开关和表单数据
   emit('confirm', {
     ...formData.value,
+    file_ext_whitelist: [...formData.value.file_ext_whitelist],
+    file_name_blacklist: [...formData.value.file_name_blacklist],
+    file_sanitize_list: [...formData.value.file_sanitize_list],
+    extra_ext_whitelist: [...formData.value.extra_ext_whitelist],
+    scrape_title: true,
+    scrape_plot: true,
     use_global_organize: useGlobalOrganize.value,
     use_global_download: useGlobalDownload.value,
     use_global_naming: useGlobalNaming.value,
     use_global_metadata: useGlobalMetadata.value,
   })
-  handleClose()
+  emit('update:show', false)
 }
 
 // 处理元数据目录选择
@@ -83,10 +122,13 @@ const handleMetadataFolderConfirm = (path: string) => {
   formData.value.metadata_folder = path
 }
 
-// 监听显示状态重置标签页
+// 监听显示状态同步表单并重置标签页
 watch(() => props.show, (show) => {
   if (show) {
     activeTab.value = 'organize'
+    syncFromProps(props.initialSettings)
+  } else {
+    syncFromProps(props.initialSettings)
   }
 })
 </script>
@@ -96,7 +138,7 @@ watch(() => props.show, (show) => {
     :show="show"
     :mask-closable="false"
     transform-origin="center"
-    @update:show="emit('update:show', $event)"
+    @update:show="(v) => (v ? emit('update:show', true) : handleClose())"
   >
     <NCard class="advanced-modal" :bordered="false">
       <template #header>

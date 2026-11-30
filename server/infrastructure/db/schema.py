@@ -37,6 +37,9 @@ SCRAPE_JOB_COLUMNS = (
     ("file_action", "TEXT"),
     ("selection_log", "TEXT"),
     ("skip_emby_check", "INTEGER DEFAULT 0"),
+    ("output_committed_at", "TEXT"),
+    ("cleanup_completed_at", "TEXT"),
+    ("cleanup_error", "TEXT"),
 )
 
 HISTORY_COLUMNS = (
@@ -394,7 +397,10 @@ async def _create_job_tables(db: aiosqlite.Connection) -> None:
             continuation_history_id TEXT,
             file_action TEXT,
             selection_log TEXT,
-            skip_emby_check INTEGER DEFAULT 0
+            skip_emby_check INTEGER DEFAULT 0,
+            output_committed_at TEXT,
+            cleanup_completed_at TEXT,
+            cleanup_error TEXT
         )
     """)
     await migrate_scrape_jobs_table(db)

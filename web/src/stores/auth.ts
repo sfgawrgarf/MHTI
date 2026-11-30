@@ -191,6 +191,7 @@ export const useAuthStore = defineStore('auth', () => {
     } catch {
       // 忽略登出错误
     }
+    useWebSocket().disconnect()
     clearTokens()
     isAuthenticated.value = false
     username.value = null

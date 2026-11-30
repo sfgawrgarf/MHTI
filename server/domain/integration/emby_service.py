@@ -2,6 +2,7 @@
 
 import logging
 import time
+from urllib.parse import quote
 
 import httpx
 from server.common.credential_scope import same_credential_scope
@@ -22,6 +23,8 @@ from server.models.emby import (
 from server.domain.system.config_service import ConfigService
 
 logger = logging.getLogger(__name__)
+MAX_EMBY_PAGES = 500
+MAX_EMBY_ITEMS = 50_000
 
 
 class EmbyService:
@@ -143,7 +146,7 @@ class EmbyService:
         try:
             if user_id:
                 # 使用用户视图 API，返回数据包含 ChildCount
-                resp = await client.get(f"/Users/{user_id}/Views")
+                resp = await client.get(f"/Users/{quote(user_id, safe='')}/Views")
                 resp.raise_for_status()
                 data = resp.json()
 
@@ -296,6 +299,12 @@ class EmbyService:
         for item in items:
             provider = item.get("ProviderIds") or {}
             remote_id = provider.get("Tmdb")
+            parsed_tmdb_id: int | None = None
+            if remote_id not in (None, ""):
+                try:
+                    parsed_tmdb_id = int(remote_id)
+                except (TypeError, ValueError):
+                    parsed_tmdb_id = None
             item_name = item.get("Name") or ""
             if tmdb_id and remote_id:
                 if str(remote_id) != str(tmdb_id):
@@ -309,14 +318,16 @@ class EmbyService:
                 continue
             ranked.setdefault(rank, []).append(EmbySeriesMatch(
                 id=item["Id"], name=item_name, year=item.get("ProductionYear"),
-                path=item.get("Path"), tmdb_id=int(remote_id) if remote_id else None,
+                path=item.get("Path"), tmdb_id=parsed_tmdb_id,
             ))
         return ranked[min(ranked)] if ranked else []
 
     @staticmethod
     async def _item_pages(client, query: dict) -> list[dict]:
         found = []
-        while True:
+        pages = 0
+        while pages < MAX_EMBY_PAGES and len(found) < MAX_EMBY_ITEMS:
+            pages += 1
             page_params = {**query, "StartIndex": str(len(found))} if found else query
             resp = await client.get("/Items", params=page_params)
             resp.raise_for_status()
@@ -329,7 +340,7 @@ class EmbyService:
             found.extend(entries)
             if len(found) >= page.get("TotalRecordCount", len(found)):
                 break
-        return found
+        return found[:MAX_EMBY_ITEMS]
 
 
     async def _check_episode(
@@ -366,7 +377,7 @@ class EmbyService:
                 )
                 return EmbyEpisodeMatch(
                     id=item["Id"],
-                    name=item["Name"],
+                    name=item.get("Name") or "",
                     season=season,
                     episode=episode,
                     path=item.get("Path"),

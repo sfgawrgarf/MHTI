@@ -238,23 +238,35 @@ class FileService:
 
         for item in folder.rglob("*"):
             check_file_cancelled()
-            if item.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS and not is_internal_video_path(item) and item.is_file():
-                if len(video_files) >= MAX_DISCOVERED_FILES:
-                    raise InvalidFolderError(
-                        str(folder),
-                        reason=f"扫描结果超过上限（{MAX_DISCOVERED_FILES} 个视频文件）",
-                    )
-                stat = item.stat()
-                mtime = datetime.fromtimestamp(stat.st_mtime).isoformat()
-                video_files.append(
-                    ScannedFile(
-                        filename=item.name,
-                        path=str(item.absolute()),
-                        size=stat.st_size,
-                        extension=item.suffix.lower(),
-                        mtime=mtime,
-                    )
+            if (
+                item.suffix.lower() not in SUPPORTED_VIDEO_EXTENSIONS
+                or is_internal_video_path(item)
+            ):
+                continue
+            try:
+                resolved_item = validate_media_path(
+                    str(item),
+                    must_exist=True,
+                    require_file=True,
                 )
+                stat = resolved_item.stat()
+            except (PathSecurityError, OSError):
+                continue
+            if len(video_files) >= MAX_DISCOVERED_FILES:
+                raise InvalidFolderError(
+                    str(folder),
+                    reason=f"扫描结果超过上限（{MAX_DISCOVERED_FILES} 个视频文件）",
+                )
+            mtime = datetime.fromtimestamp(stat.st_mtime).isoformat()
+            video_files.append(
+                ScannedFile(
+                    filename=item.name,
+                    path=str(item.absolute()),
+                    size=stat.st_size,
+                    extension=item.suffix.lower(),
+                    mtime=mtime,
+                )
+            )
 
         return video_files
 

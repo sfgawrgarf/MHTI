@@ -1,19 +1,26 @@
 """Storage locator models."""
 
 from enum import Enum
+from pathlib import PurePosixPath
 
 from pydantic import BaseModel
 
 
 P115_VIRTUAL_ROOT_PATH = "/115网盘"
+_P115_VIRTUAL_ROOT_NAME = P115_VIRTUAL_ROOT_PATH.lstrip("/")
 
 
 def is_p115_virtual_path(path: str) -> bool:
     """Return whether a path belongs to the provider-only 115 namespace."""
+    if not isinstance(path, str) or not path or "\x00" in path or "\\" in path:
+        return False
     normalized = path.rstrip("/")
-    return normalized == P115_VIRTUAL_ROOT_PATH or normalized.startswith(
-        f"{P115_VIRTUAL_ROOT_PATH}/"
-    )
+    if not normalized.startswith("/"):
+        return False
+    parts = PurePosixPath(normalized).parts
+    if ".." in parts:
+        return False
+    return len(parts) >= 2 and parts[0] == "/" and parts[1] == _P115_VIRTUAL_ROOT_NAME
 
 
 class StorageProvider(str, Enum):

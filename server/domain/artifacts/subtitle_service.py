@@ -92,14 +92,24 @@ class SubtitleService:
         subtitles = []
         for file_path in folder.rglob("*"):
             check_file_cancelled()
-            if file_path.is_file() and file_path.suffix.lower() in SUBTITLE_EXTENSIONS:
-                if len(subtitles) >= MAX_DISCOVERED_FILES:
-                    raise InvalidFolderError(
-                        str(folder),
-                        reason=f"字幕扫描结果超过上限（{MAX_DISCOVERED_FILES} 个文件）",
-                    )
-                subtitle = self._parse_subtitle_file(file_path)
-                subtitles.append(subtitle)
+            if file_path.suffix.lower() not in SUBTITLE_EXTENSIONS:
+                continue
+            try:
+                validate_media_path(
+                    str(file_path),
+                    must_exist=True,
+                    require_file=True,
+                )
+                file_path.stat()
+            except (PathSecurityError, OSError):
+                continue
+            if len(subtitles) >= MAX_DISCOVERED_FILES:
+                raise InvalidFolderError(
+                    str(folder),
+                    reason=f"字幕扫描结果超过上限（{MAX_DISCOVERED_FILES} 个文件）",
+                )
+            subtitle = self._parse_subtitle_file(file_path)
+            subtitles.append(subtitle)
 
         return SubtitleScanResponse(subtitles=subtitles, total=len(subtitles))
 
@@ -130,13 +140,24 @@ class SubtitleService:
         if video_files is None:
             video_files = []
             for file_path in folder.rglob("*"):
-                if file_path.is_file() and file_path.suffix.lower() in VIDEO_EXTENSIONS:
-                    if len(video_files) >= MAX_DISCOVERED_FILES:
-                        raise InvalidFolderError(
-                            str(folder),
-                            reason=f"视频扫描结果超过上限（{MAX_DISCOVERED_FILES} 个文件）",
-                        )
-                    video_files.append(str(file_path.relative_to(folder)))
+                check_file_cancelled()
+                if file_path.suffix.lower() not in VIDEO_EXTENSIONS:
+                    continue
+                try:
+                    validate_media_path(
+                        str(file_path),
+                        must_exist=True,
+                        require_file=True,
+                    )
+                    file_path.stat()
+                except (PathSecurityError, OSError):
+                    continue
+                if len(video_files) >= MAX_DISCOVERED_FILES:
+                    raise InvalidFolderError(
+                        str(folder),
+                        reason=f"视频扫描结果超过上限（{MAX_DISCOVERED_FILES} 个文件）",
+                    )
+                video_files.append(str(file_path.relative_to(folder)))
         elif len(video_files) > MAX_SUBTITLE_ASSOCIATE_VIDEOS:
             raise InvalidFolderError(
                 str(folder),
@@ -151,13 +172,17 @@ class SubtitleService:
         for video in video_files:
             try:
                 video_path = validate_media_path(str(folder / video))
-            except PathSecurityError:
+            except (PathSecurityError, OSError):
                 continue
             video_stem = Path(video).stem
             matched_subs = []
 
             for sub in subtitles:
-                if Path(sub.path).parent.resolve() != video_path.parent:
+                try:
+                    sub_parent = Path(sub.path).parent.resolve()
+                except OSError:
+                    continue
+                if sub_parent != video_path.parent:
                     continue
                 # Get subtitle base name (without language tag)
                 sub_base = self._get_base_name(sub.filename)

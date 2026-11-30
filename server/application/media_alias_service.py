@@ -118,6 +118,7 @@ class MediaAliasService:
 
         inserted = 0
         async with db_context() as db:
+            await db.execute("BEGIN IMMEDIATE")
             for alias_type, display_alias, alias_season, alias_episode in aliases:
                 inserted += await self._remember_one(
                     db,
@@ -148,12 +149,14 @@ class MediaAliasService:
         if not normalized:
             return 0
         cursor = await db.execute(
-            "SELECT tmdb_id, season, episode FROM media_aliases "
+            "SELECT tmdb_id, season, episode, source FROM media_aliases "
             "WHERE alias_type = ? AND normalized_alias = ?",
             (alias_type, normalized),
         )
         existing = await cursor.fetchone()
         if existing is not None:
+            if existing["source"] == "conflict":
+                return 0
             same_identity = int(existing["tmdb_id"]) == tmdb_id
             if alias_type == "release":
                 same_identity = (

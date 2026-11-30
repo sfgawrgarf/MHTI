@@ -61,6 +61,11 @@ const load = async () => {
   }
 }
 
+const getErrorDetail = (error: unknown, fallback: string) => {
+  const err = error as { response?: { data?: { detail?: string } } }
+  return err?.response?.data?.detail || fallback
+}
+
 const save = async () => {
   saving.value = true
   try {
@@ -71,7 +76,7 @@ const save = async () => {
     apiKey.value = ''
     message.success('AI 配置已保存')
   } catch (error) {
-    message.error('保存 AI 配置失败')
+    message.error(getErrorDetail(error, '保存 AI 配置失败'))
     console.error(error)
   } finally {
     saving.value = false
@@ -85,7 +90,7 @@ const recognize = async () => {
   try {
     result.value = await aiApi.recognize(testPath.value.trim())
   } catch (error) {
-    message.error('识别请求失败')
+    message.error(getErrorDetail(error, '识别请求失败'))
     console.error(error)
   } finally {
     recognitionLoading.value = false

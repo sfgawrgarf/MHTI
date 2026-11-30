@@ -36,6 +36,8 @@ export function useFolderBrowser(options: UseFolderBrowserOptions = {}) {
   const currentFileId = ref<string | null>(null)
   // 父目录的 file_id（来自后端响应），返回上级时直接使用，无需前端维护栈
   const parentFileId = ref<string | null>(null)
+  // 115 目录 path → file_id 索引（面包屑跳转时按路径定位祖先目录）
+  const dirIdByPath = new Map<string, string>([['/115网盘', '0']])
 
   let loadSequence = 0
 
@@ -66,8 +68,25 @@ export function useFolderBrowser(options: UseFolderBrowserOptions = {}) {
       entries.value = allEntries
       currentProvider.value = effectiveProvider
       // 优先用后端返回的 file_id（115 子目录必须），fallback 到请求时的值
-      currentFileId.value = response.current_file_id ?? effectiveFileId ?? null
+      const resolvedFileId = response.current_file_id ?? effectiveFileId ?? null
+      currentFileId.value = resolvedFileId
       parentFileId.value = response.parent_file_id ?? null
+
+      // 登记 115 目录的 path → file_id（当前目录、父目录及子目录项）
+      if (effectiveProvider === '115') {
+        if (response.current_path && resolvedFileId) {
+          dirIdByPath.set(response.current_path, resolvedFileId)
+        }
+        if (response.parent_path && response.parent_file_id) {
+          dirIdByPath.set(response.parent_path, response.parent_file_id)
+        }
+      }
+      for (const entry of allEntries) {
+        if (entry.is_dir && entry.file_id && (entry.provider === '115' || effectiveProvider === '115')) {
+          dirIdByPath.set(entry.path, entry.file_id)
+        }
+      }
+
       options.onLoaded?.({ ...response, entries: allEntries })
     } catch (error: unknown) {
       if (sequence === loadSequence) options.onError?.(error)
@@ -81,15 +100,40 @@ export function useFolderBrowser(options: UseFolderBrowserOptions = {}) {
     if (!entry.is_dir) return
     // 点击虚拟 115 根入口 → 切到 115 provider
     if (entry.is_virtual && entry.provider === '115') {
-      loadDirectory(entry.path, '115', entry.file_id ?? '0')
+      const targetId = entry.file_id ?? '0'
+      dirIdByPath.set(entry.path, targetId)
+      loadDirectory(entry.path, '115', targetId)
       return
     }
     // 同 provider 内进入子目录：115 用 file_id，本地用 path
     if (currentProvider.value === '115') {
+      if (entry.file_id) dirIdByPath.set(entry.path, entry.file_id)
       loadDirectory(entry.path, '115', entry.file_id ?? null)
     } else {
       loadDirectory(entry.path, 'local', null)
     }
+  }
+
+  // 面包屑跳转：'' 回本地根；115 路径从 dirIdByPath 解析正确祖先 file_id
+  const navigateTo = (path: string) => {
+    if (path === '') {
+      loadDirectory('', 'local', null)
+      return
+    }
+    if (path === '/115网盘') {
+      loadDirectory('/115网盘', '115', '0')
+      return
+    }
+    if (currentProvider.value === '115' || path.startsWith('/115网盘/')) {
+      const targetFileId = dirIdByPath.get(path)
+      if (targetFileId !== undefined) {
+        loadDirectory(path, '115', targetFileId)
+      } else {
+        loadDirectory('/115网盘', '115', '0')
+      }
+      return
+    }
+    loadDirectory(path, 'local', null)
   }
 
   // 返回上级
@@ -127,8 +171,17 @@ export function useFolderBrowser(options: UseFolderBrowserOptions = {}) {
     }
   }
 
-  // 重置为本地根并加载指定路径（打开弹窗时的统一入口）
+  // 重置并加载指定路径（打开弹窗时的统一入口）；115 路径不走本地文件系统
   const reset = (path: string = '') => {
+    dirIdByPath.clear()
+    dirIdByPath.set('/115网盘', '0')
+    if (path === '/115网盘' || path.startsWith('/115网盘/')) {
+      currentProvider.value = '115'
+      currentFileId.value = '0'
+      parentFileId.value = null
+      loadDirectory('/115网盘', '115', '0')
+      return
+    }
     currentProvider.value = 'local'
     currentFileId.value = null
     parentFileId.value = null
@@ -156,6 +209,7 @@ export function useFolderBrowser(options: UseFolderBrowserOptions = {}) {
     parentFileId,
     loadDirectory,
     enterDirectory,
+    navigateTo,
     goUp,
     refresh,
     buildLocator,

@@ -13,6 +13,7 @@ from server.models.template import (
     TemplatePreviewResponse,
     TemplateValidationResult,
     TemplateVariable,
+    parse_safe_template,
 )
 
 
@@ -26,9 +27,6 @@ DEFAULT_SAMPLE_DATA = {
     "episode_title": "凛冬将至",
     "air_date": "2011-04-17",
 }
-
-# Regex pattern to find template variables
-VARIABLE_PATTERN = re.compile(r"\{(\w+)(?::[^}]+)?\}")
 
 # Valid variable names
 VALID_VARIABLES = {v.value for v in TemplateVariable}
@@ -78,25 +76,14 @@ class TemplateService:
                 variables_found=[],
             )
 
-        # Find all variables in template
         variables_found = self._extract_variables(template)
-
-        # Check for invalid variables
-        invalid_vars = [v for v in variables_found if v not in VALID_VARIABLES]
-        if invalid_vars:
-            return TemplateValidationResult(
-                valid=False,
-                error=f"Invalid variables: {', '.join(invalid_vars)}",
-                variables_found=variables_found,
-            )
-
-        # Try to format with sample data to check syntax
         try:
-            self._format_template(template, DEFAULT_SAMPLE_DATA)
-        except (KeyError, ValueError, IndexError) as e:
+            tokens, variables_found = parse_safe_template(template)
+            self._render_tokens(tokens, DEFAULT_SAMPLE_DATA)
+        except (KeyError, ValueError, IndexError, TypeError, AttributeError) as e:
             return TemplateValidationResult(
                 valid=False,
-                error=f"Template format error: {e}",
+                error=str(e) if isinstance(e, ValueError) else f"Template format error: {e}",
                 variables_found=variables_found,
             )
 
@@ -143,7 +130,7 @@ class TemplateService:
                 preview=preview,
                 valid=True,
             )
-        except (KeyError, ValueError, IndexError) as e:
+        except (KeyError, ValueError, IndexError, TypeError, AttributeError) as e:
             return TemplatePreviewResponse(
                 template=template,
                 preview="",
@@ -183,15 +170,44 @@ class TemplateService:
         Returns:
             List of variable names found.
         """
-        matches = VARIABLE_PATTERN.findall(template)
-        # Return unique variables in order of appearance
-        seen = set()
-        result = []
-        for var in matches:
-            if var not in seen:
-                seen.add(var)
-                result.append(var)
+        from string import Formatter
+
+        seen: set[str] = set()
+        result: list[str] = []
+        try:
+            for _literal, field_name, _spec, _conv in Formatter().parse(template):
+                if field_name and field_name not in seen:
+                    seen.add(field_name)
+                    result.append(field_name)
+        except ValueError:
+            return result
         return result
+
+    def _render_tokens(
+        self,
+        tokens: list[tuple[str, str | None, str | None]],
+        data: dict[str, Any],
+    ) -> str:
+        """Render validated template tokens safely without calling str.format()."""
+        parts: list[str] = []
+        for literal_text, field_name, format_spec in tokens:
+            if literal_text:
+                parts.append(literal_text)
+            if field_name is None:
+                continue
+            value = data[field_name]
+            if format_spec:
+                if field_name == "year" and value in ("", None):
+                    parts.append("")
+                else:
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise ValueError(
+                            f"Value for '{field_name}' must be an integer for format spec ':{format_spec}'"
+                        )
+                    parts.append(format(value, format_spec))
+            else:
+                parts.append("" if value is None else str(value))
+        return "".join(parts)
 
     def _format_template(self, template: str, data: dict[str, Any]) -> str:
         """Format a template with data.
@@ -203,7 +219,8 @@ class TemplateService:
         Returns:
             Formatted string.
         """
-        return template.format(**data)
+        tokens, _ = parse_safe_template(template)
+        return self._render_tokens(tokens, data)
 
     def sanitize_filename(self, filename: str) -> str:
         """Sanitize a filename by removing invalid characters.

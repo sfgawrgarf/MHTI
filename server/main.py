@@ -251,10 +251,13 @@ async def lifespan(app: FastAPI):
 
         # Auto-start watcher service if enabled folders exist
         watcher = get_watcher_service()
-        folders, _ = await watcher.list_folders()
-        if any(f.enabled for f in folders):
-            logger.info("Detected enabled watch folders, starting watcher service")
-            await watcher.start()
+        try:
+            folders, _ = await watcher.list_folders()
+            if any(f.enabled for f in folders):
+                logger.info("Detected enabled watch folders, starting watcher service")
+                await watcher.start()
+        except Exception:
+            logger.exception("自动启动监控服务失败，应用将继续启动")
 
         from server.bootstrap import get_scheduler_service
         await get_scheduler_service().start()

@@ -2,10 +2,32 @@
 
 from datetime import datetime
 from enum import Enum
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from server.common.limits import MAX_EMBY_LIBRARY_IDS
+
+
+def _validate_emby_server_url(value: str) -> str:
+    """Validate that a non-empty Emby server URL is HTTP(S) with a valid port."""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Emby 服务器地址包含非法空白或控制字符")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Emby 服务器地址必须是带主机名的 HTTP(S) URL")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Emby 服务器地址端口无效") from exc
+    if port == 0:
+        raise ValueError("Emby 服务器地址端口无效")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError("Emby 服务器地址不能包含查询参数或片段")
+    return cleaned
 
 
 class ConflictType(str, Enum):
@@ -29,7 +51,9 @@ class EmbyConfig(BaseModel):
         max_length=MAX_EMBY_LIBRARY_IDS,
     )  # 要检查的媒体库 ID 列表
     check_before_scrape: bool = True  # 刮削前检查
-    timeout: int = 10  # 请求超时 (秒)
+    timeout: int = Field(default=10, ge=1, le=120)  # 请求超时 (秒)
+
+    _validate_url = field_validator("server_url")(_validate_emby_server_url)
 
 
 class EmbyConfigRequest(BaseModel):
@@ -44,7 +68,9 @@ class EmbyConfigRequest(BaseModel):
         max_length=MAX_EMBY_LIBRARY_IDS,
     )
     check_before_scrape: bool = True
-    timeout: int = 10
+    timeout: int = Field(default=10, ge=1, le=120)
+
+    _validate_url = field_validator("server_url")(_validate_emby_server_url)
 
 
 class EmbyConfigResponse(BaseModel):

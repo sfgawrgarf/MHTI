@@ -34,6 +34,16 @@ def operation_kind(value: str):
 
 
 _retry_input: ContextVar[tuple[Path, dict, bool] | None] = ContextVar("retry_input", default=None)
+_ephemeral_source: ContextVar[bool] = ContextVar("ephemeral_source", default=False)
+
+
+@contextmanager
+def ephemeral_input(enabled: bool = True):
+    token = _ephemeral_source.set(enabled)
+    try:
+        yield
+    finally:
+        _ephemeral_source.reset(token)
 
 
 @contextmanager
@@ -112,7 +122,9 @@ def begin_publish(source: Path, destination: Path, mode) -> dict | None:
         return None
     return new_record(kind.get(), source=str(source), destination=str(destination),
                       mode=getattr(mode, 'value', mode), source_signature=signature(source),
-                      details=details.get(), verified_retry=kind.get() == 'media' and bool(_retry_input.get() and _retry_input.get()[2]))
+                      details=details.get(),
+                      verified_retry=kind.get() == 'media' and bool(_retry_input.get() and _retry_input.get()[2]),
+                      ephemeral_source=kind.get() == 'media' and bool(_ephemeral_source.get()))
 
 
 def _identity(path: Path) -> dict | None:
@@ -167,8 +179,18 @@ def cleanup_staging(item: dict) -> bool:
         expected = info.get('payload_signature')
         if expected is not None:
             owned = actual == expected
-        else:
+        elif info.get('payload_identity') is not None:
             owned = info.get('payload_identity') == _identity(payload) and not payload.is_symlink()
+        elif item.get('mode') in {'move', 'hardlink'} and item.get('source_signature'):
+            src = item['source_signature']
+            owned = (
+                not payload.is_symlink()
+                and _identity(payload) == {'dev': src['dev'], 'ino': src['ino']}
+            )
+        elif item.get('mode') == 'symlink' and item.get('source'):
+            owned = payload.is_symlink() and os.readlink(payload) == item['source']
+        else:
+            owned = False
         if not owned:
             raise RecoveryConflict(f'发布暂存文件身份发生变化: {payload}')
         payload.unlink()

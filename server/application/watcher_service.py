@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -66,9 +67,15 @@ class PendingFile:
 class VideoFileHandler(FileSystemEventHandler):
     """处理视频文件事件的处理器"""
 
-    def __init__(self, folder: WatchedFolder, callback: Callable[[str, WatchedFolder], None]):
+    def __init__(
+        self,
+        folder: WatchedFolder,
+        callback: Callable[[str, WatchedFolder], None],
+        loop: asyncio.AbstractEventLoop | None = None,
+    ):
         self.folder = folder
         self.callback = callback
+        self._loop = loop
 
     def _is_video_file(self, path: str) -> bool:
         """检查是否为视频文件"""
@@ -76,13 +83,23 @@ class VideoFileHandler(FileSystemEventHandler):
         from server.domain.media.file_service import is_internal_video_path
         return ext in VIDEO_EXTENSIONS and not is_internal_video_path(Path(path))
 
+    def _dispatch(self, path: str) -> None:
+        """Marshal watchdog thread callbacks onto the service event loop."""
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self.callback, path, self.folder)
+                return
+            except RuntimeError:
+                pass
+        self.callback(path, self.folder)
+
     def on_created(self, event: FileCreatedEvent) -> None:
         """文件创建事件"""
         if event.is_directory:
             return
         if self._is_video_file(event.src_path):
             logger.info(f"检测到新文件: {event.src_path}")
-            self.callback(event.src_path, self.folder)
+            self._dispatch(event.src_path)
 
     def on_moved(self, event: FileMovedEvent) -> None:
         """文件移动事件（重命名）"""
@@ -90,7 +107,7 @@ class VideoFileHandler(FileSystemEventHandler):
             return
         if self._is_video_file(event.dest_path):
             logger.info(f"检测到移动文件: {event.dest_path}")
-            self.callback(event.dest_path, self.folder)
+            self._dispatch(event.dest_path)
 
 
 class WatchStrategy(ABC):
@@ -118,15 +135,28 @@ class WatchStrategy(ABC):
 class RealtimeStrategy(WatchStrategy):
     """实时监控策略 - 使用 watchdog"""
 
-    def __init__(self, folder: WatchedFolder, on_file_detected: Callable[[str, WatchedFolder], None]):
+    def __init__(
+        self,
+        folder: WatchedFolder,
+        on_file_detected: Callable[[str, WatchedFolder], None],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ):
         super().__init__(folder, on_file_detected)
         self._observer: Observer | None = None
+        self._loop = loop
 
     async def start(self) -> None:
         if self._running or not await run_file_io(Path(self.folder.path).exists):
             return
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
         self._observer = Observer()
-        handler = VideoFileHandler(self.folder, self.on_file_detected)
+        handler = VideoFileHandler(self.folder, self.on_file_detected, loop=loop)
         self._observer.schedule(handler, self.folder.path, recursive=True)
         self._observer.start()
         self._running = True
@@ -244,6 +274,7 @@ class P115ScanStrategy(WatchStrategy):
             except asyncio.CancelledError:
                 pass
         self._known_file_ids.clear()
+        self.detected_meta.clear()
 
     async def _init_known_files(self) -> None:
         """首次扫描记录已有文件，不触发回调。"""
@@ -312,6 +343,8 @@ class P115EventStrategy(WatchStrategy):
         "offline_download",
     }
 
+    MAX_PROCESSED_FILE_IDS = 10_000
+
     def __init__(self, folder: WatchedFolder, on_file_detected: Callable[[str, WatchedFolder], None]):
         super().__init__(folder, on_file_detected)
         self._scan_task: asyncio.Task | None = None
@@ -323,8 +356,14 @@ class P115EventStrategy(WatchStrategy):
         # 监控目录及其所有子目录的 id 集合（用于 parent_id 匹配）
         self._watched_dir_ids: set[str] = set()
         self._directory_paths: dict[str, str] = {}
-        # 已处理过的 file_id 集合（防止刮削产生的整理事件导致循环）
-        self._processed_file_ids: set[str] = set()
+        # 已处理过的 file_id 有界集合（防止刮削产生的整理事件导致循环且限制内存）
+        self._processed_file_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_processed_file_id(self, file_id: str) -> None:
+        self._processed_file_ids[file_id] = None
+        self._processed_file_ids.move_to_end(file_id)
+        while len(self._processed_file_ids) > self.MAX_PROCESSED_FILE_IDS:
+            self._processed_file_ids.popitem(last=False)
 
     async def _get_client(self):
         """懒加载 115 client。"""
@@ -371,6 +410,11 @@ class P115EventStrategy(WatchStrategy):
                 await task
             except asyncio.CancelledError:
                 pass
+        self._processed_file_ids.clear()
+        self._watched_dir_ids.clear()
+        self._directory_paths.clear()
+        self._boundary_events.clear()
+        self.detected_meta.clear()
 
     async def _init(self) -> None:
         """首次初始化：收集子目录 id + 记录当前最大事件时间（不触发回调）。"""
@@ -578,7 +622,7 @@ class P115EventStrategy(WatchStrategy):
         }
         self.on_file_detected(virtual_path, self.folder)
         if file_id:
-            self._processed_file_ids.add(str(file_id))
+            self._remember_processed_file_id(str(file_id))
         logger.info(f"[115事件] 检测到新文件: {file_name}")
 
 
@@ -631,44 +675,45 @@ class WatcherService:
 
     async def create_folder(self, folder: WatchedFolderCreate) -> WatchedFolder:
         """Create a new watched folder."""
-        await self._ensure_db()
+        async with self._lifecycle_lock:
+            await self._ensure_db()
 
-        folder = folder.model_copy(
-            update={
-                "path": self._validate_folder_path(folder.path, folder.provider),
-                "output_dir": (
-                    self._validate_output_path(folder.output_dir, folder.provider)
-                    if folder.output_dir
-                    else None
-                ),
-            }
-        )
+            folder = folder.model_copy(
+                update={
+                    "path": self._validate_folder_path(folder.path, folder.provider),
+                    "output_dir": (
+                        self._validate_output_path(folder.output_dir, folder.provider)
+                        if folder.output_dir
+                        else None
+                    ),
+                }
+            )
 
-        folder_id = str(uuid.uuid4())[:8]
-        now = datetime.now()
+            folder_id = str(uuid.uuid4())[:8]
+            now = datetime.now()
 
-        await self._repo.insert_folder(folder_id, folder, now.isoformat())
+            await self._repo.insert_folder(folder_id, folder, now.isoformat())
 
-        new_folder = WatchedFolder(
-            id=folder_id,
-            path=folder.path,
-            enabled=folder.enabled,
-            mode=folder.mode,
-            scan_interval_seconds=folder.scan_interval_seconds,
-            file_stable_seconds=folder.file_stable_seconds,
-            auto_scrape=folder.auto_scrape,
-            output_dir=folder.output_dir,
-            provider=folder.provider,
-            file_id=folder.file_id,
-            last_scan=None,
-            created_at=now,
-        )
+            new_folder = WatchedFolder(
+                id=folder_id,
+                path=folder.path,
+                enabled=folder.enabled,
+                mode=folder.mode,
+                scan_interval_seconds=folder.scan_interval_seconds,
+                file_stable_seconds=folder.file_stable_seconds,
+                auto_scrape=folder.auto_scrape,
+                output_dir=folder.output_dir,
+                provider=folder.provider,
+                file_id=folder.file_id,
+                last_scan=None,
+                created_at=now,
+            )
 
-        # 如果服务正在运行且文件夹启用，立即启动监控
-        if self._running and folder.enabled:
-            await self._start_folder_watch(new_folder)
+            # 如果服务正在运行且文件夹启用，立即启动监控
+            if self._running and folder.enabled:
+                await self._start_folder_watch(new_folder)
 
-        return new_folder
+            return new_folder
 
     async def list_folders(self) -> tuple[list[WatchedFolder], int]:
         """List all watched folders."""
@@ -691,8 +736,9 @@ class WatcherService:
     async def update_folder(
         self, folder_id: str, update: WatchedFolderUpdate
     ) -> WatchedFolder | None:
-        async with self._pending_lock:
-            return await self._update_folder_locked(folder_id, update)
+        async with self._lifecycle_lock:
+            async with self._pending_lock:
+                return await self._update_folder_locked(folder_id, update)
 
     async def _update_folder_locked(
         self, folder_id: str, update: WatchedFolderUpdate
@@ -736,8 +782,9 @@ class WatcherService:
         return updated_folder
 
     async def delete_folder(self, folder_id: str) -> bool:
-        async with self._pending_lock:
-            return await self._delete_folder_locked(folder_id)
+        async with self._lifecycle_lock:
+            async with self._pending_lock:
+                return await self._delete_folder_locked(folder_id)
 
     async def _delete_folder_locked(self, folder_id: str) -> bool:
         """Delete a watched folder."""
@@ -789,7 +836,8 @@ class WatcherService:
             else:
                 strategy = P115ScanStrategy(folder, self._on_file_detected)
         elif folder.mode == WatcherMode.REALTIME:
-            strategy = RealtimeStrategy(folder, self._on_file_detected)
+            loop = asyncio.get_running_loop()
+            strategy = RealtimeStrategy(folder, self._on_file_detected, loop=loop)
         else:
             strategy = CompatStrategy(folder, self._on_file_detected)
         await strategy.start()
@@ -833,15 +881,26 @@ class WatcherService:
                 if not enabled_folders:
                     logger.warning("没有启用的监控文件夹")
 
-                # 为每个文件夹启动独立的监控策略
+                # 为每个文件夹启动独立的监控策略；单个目录暂时不可用不阻断其余目录
+                started_folders: list[WatchedFolder] = []
+                failed_count = 0
                 for folder in enabled_folders:
-                    await self._start_folder_watch(folder)
+                    try:
+                        await self._start_folder_watch(folder)
+                        started_folders.append(folder)
+                    except Exception as exc:
+                        failed_count += 1
+                        logger.error(
+                            "监控目录启动失败（已跳过，不影响其余目录）path=%s: %s",
+                            folder.path,
+                            exc,
+                        )
 
                 self._running = True
-                self._status = WatcherStatus.RUNNING
+                self._status = WatcherStatus.ERROR if failed_count else WatcherStatus.RUNNING
                 self._process_task = asyncio.create_task(self._process_pending_files())
                 self._initial_scan_task = asyncio.create_task(
-                    self._initial_scan(enabled_folders)
+                    self._initial_scan(started_folders, verify_active=True)
                 )
             except BaseException:
                 await self._stop_locked()
@@ -849,14 +908,44 @@ class WatcherService:
 
             logger.info(f"监控服务已启动，共 {len(self._strategies)} 个文件夹")
 
-    async def _initial_scan(self, folders: list[WatchedFolder]) -> None:
+    async def _resolve_active_scan_folder(
+        self, folder: WatchedFolder, *, verify_active: bool
+    ) -> WatchedFolder | None:
+        if not self._running:
+            return None
+        if verify_active and folder.id not in self._strategies:
+            return None
+        current_folder = await self.get_folder(folder.id)
+        if current_folder is None:
+            return None if verify_active else folder
+        if not current_folder.enabled:
+            return None
+        return current_folder
+
+    async def _initial_scan(
+        self,
+        folders: list[WatchedFolder],
+        *,
+        verify_active: bool = False,
+    ) -> None:
         """启动时执行一次全量扫描，跳过已有待处理任务的文件"""
         from server.application.scrape_job_service import ScrapeJobService
-        scrape_service = ScrapeJobService()
+
+        try:
+            scrape_service = ScrapeJobService(db_path=self.db_path)
+        except TypeError:
+            scrape_service = ScrapeJobService()
         pending_paths = await scrape_service.get_pending_file_paths()
         logger.info(f"已有 {len(pending_paths)} 个待处理任务，初始扫描将跳过这些文件")
 
         for folder in folders:
+            current_folder = await self._resolve_active_scan_folder(
+                folder, verify_active=verify_active
+            )
+            if current_folder is None:
+                logger.info("跳过已禁用或已删除的初始监控目录: %s", folder.path)
+                continue
+            folder = current_folder
             try:
                 safe_folder_path = await run_file_io(self._validate_folder_path,
                     folder.path,
@@ -870,7 +959,7 @@ class WatcherService:
 
             # 115 网盘目录：用 P115Service 扫描（不走本地 os.walk）
             if folder.provider == "115":
-                await self._initial_scan_p115(folder, pending_paths)
+                await self._initial_scan_p115(folder, pending_paths, verify_active=verify_active)
                 continue
 
             try:
@@ -880,37 +969,59 @@ class WatcherService:
                 continue
             stable_files: list[DetectedFile] = []
             current_time = time.time()
-            for filepath, size, modified_at, *_ in snapshot:
-                if filepath in pending_paths:
+            async with self._pending_lock:
+                still_active = await self._resolve_active_scan_folder(
+                    folder, verify_active=verify_active
+                )
+                if still_active is None:
                     continue
-                if current_time - modified_at >= folder.file_stable_seconds:
-                    stable_files.append(DetectedFile(
-                        path=filepath, detected_at=datetime.now(),
-                        file_size=size, stable=True,
-                    ))
-                else:
-                    self._pending_files[filepath] = PendingFile(
-                        path=filepath, detected_at=current_time,
-                        folder=folder, file_size=size,
-                    )
+                folder = still_active
+                for filepath, size, modified_at, *_ in snapshot:
+                    if filepath in pending_paths:
+                        continue
+                    if current_time - modified_at >= folder.file_stable_seconds:
+                        stable_files.append(DetectedFile(
+                            path=filepath, detected_at=datetime.now(),
+                            file_size=size, stable=True,
+                        ))
+                    else:
+                        self._pending_files[filepath] = PendingFile(
+                            path=filepath, detected_at=current_time,
+                            folder=folder, file_size=size,
+                        )
 
             await self._repo.update_last_scan(folder.id, datetime.now().isoformat())
 
             if stable_files and folder.auto_scrape:
                 logger.info(f"初始扫描发现 {len(stable_files)} 个稳定文件")
                 completed = await self._create_jobs_for_files(stable_files, folder)
-                self._queue_failed_files(stable_files, folder, completed)
+                async with self._pending_lock:
+                    if await self._resolve_active_scan_folder(folder, verify_active=verify_active) is not None:
+                        self._queue_failed_files(stable_files, folder, completed)
 
-    async def _initial_scan_p115(self, folder: WatchedFolder, pending_paths: set[str]) -> None:
+    async def _initial_scan_p115(
+        self,
+        folder: WatchedFolder,
+        pending_paths: set[str],
+        *,
+        verify_active: bool = False,
+    ) -> None:
         """启动时扫描 115 目录（不走本地 os.walk）。"""
         try:
             from server.domain.integration.p115_service import P115Service
             from server.domain.system.config_service import ConfigService
-            svc = P115Service(ConfigService())
+            svc = P115Service(ConfigService(db_path=self.db_path))
             entries = await svc.scan_folder(path=folder.path, file_id=folder.file_id)
         except Exception as e:
             logger.warning(f"[115监控] 初始扫描失败（可能未登录）: {e}")
             return
+
+        still_active = await self._resolve_active_scan_folder(
+            folder, verify_active=verify_active
+        )
+        if still_active is None:
+            return
+        folder = still_active
 
         stable_files: list[DetectedFile] = []
         for entry in entries:
@@ -933,7 +1044,9 @@ class WatcherService:
         if stable_files and folder.auto_scrape:
             logger.info(f"[115监控] 初始扫描发现 {len(stable_files)} 个文件")
             completed = await self._create_jobs_for_files(stable_files, folder)
-            self._queue_failed_files(stable_files, folder, completed)
+            async with self._pending_lock:
+                if await self._resolve_active_scan_folder(folder, verify_active=verify_active) is not None:
+                    self._queue_failed_files(stable_files, folder, completed)
 
     def _on_file_detected(self, path: str, folder: WatchedFolder) -> None:
         """文件检测回调"""
@@ -1195,7 +1308,10 @@ class WatcherService:
             logger.warning("未配置整理目录，跳过创建任务")
             return set()
 
-        scrape_service = ScrapeJobService()
+        try:
+            scrape_service = ScrapeJobService(db_path=self.db_path)
+        except TypeError:
+            scrape_service = ScrapeJobService()
 
         # 对 115 folder 预解析 output_locator（整理目标目录的 115 file_id）
         from server.models.storage import StorageLocator, StorageProvider

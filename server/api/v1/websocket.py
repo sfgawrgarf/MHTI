@@ -269,8 +269,10 @@ async def _timeout_monitor(
                 from server.domain.identity.session_service import session_service
 
                 try:
+                    # Validate by session_id only so renaming the account username
+                    # does not disconnect an otherwise active session.
                     session_active = await session_service.is_session_active(
-                        session_id, username
+                        session_id
                     )
                 except Exception:
                     logger.exception("[%s] 无法重新验证 WebSocket 会话", client_id)

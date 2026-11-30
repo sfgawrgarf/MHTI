@@ -9,7 +9,7 @@
 import { NButton, NIcon, NPopconfirm } from 'naive-ui'
 import { ArrowBackOutline, ConstructOutline, StopCircleOutline } from '@vicons/ionicons5'
 import type { HistoryRecordDetail } from '@/modules/history/types'
-import type { BadgeTone } from '@/modules/history/utils'
+import { canRescrapeRecord, type BadgeTone } from '@/modules/history/utils'
 import RecordActions from '@/modules/history/components/RecordActions.vue'
 import StatusBadge from '@/shared/components/business/StatusBadge.vue'
 
@@ -68,6 +68,7 @@ const emit = defineEmits<{
         处理
       </NButton>
       <NButton
+        v-if="canRescrapeRecord(record)"
         size="small"
         :disabled="busy"
         aria-label="按 TMDB ID 重刮"

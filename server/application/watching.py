@@ -6,7 +6,7 @@ import logging
 import uuid
 from datetime import datetime
 
-from server.common.path_security import validate_media_directory
+from server.common.path_security import validate_media_directory, validate_media_path
 from server.domain.integration.p115_service import P115Service
 from server.domain.system.config_service import ConfigService
 from server.models.storage import is_p115_virtual_path
@@ -56,6 +56,7 @@ class WatcherConfigUseCase:
         existing_by_path = {folder.path: folder for folder in existing_folders}
         scan_interval = watch_scan_interval(config.performance_mode)
         desired: list[WatchedFolder] = []
+        seen_paths: set[str] = set()
         p115_client = None
 
         for requested_path in config.watch_dirs:
@@ -64,30 +65,43 @@ class WatcherConfigUseCase:
             existing = existing_by_path.get(path)
             file_id = existing.file_id if existing is not None else None
 
-            if config.enabled:
-                if provider == "local":
+            if provider == "local":
+                if config.enabled:
                     path = str(validate_media_directory(path))
-                    existing = existing or existing_by_path.get(path)
-                    if existing is not None:
-                        file_id = existing.file_id
-                else:
-                    try:
-                        p115_config = await self._config_service.get_115_config()
-                        if not p115_config.is_logged_in:
-                            raise RuntimeError("115 尚未登录")
-                        if p115_client is None:
-                            p115_client = await self._p115_service._load_p115_client_with_config(
-                                p115_config
-                            )
-                        normalized = self._p115_service._normalize_virtual_path(path)
-                        resolved_id = await self._p115_service._resolve_directory_id(
-                            client=p115_client,
-                            path=normalized,
-                            file_id=None,
+                elif existing is None:
+                    path = str(validate_media_path(path))
+                existing = existing or existing_by_path.get(path)
+                if existing is not None:
+                    file_id = existing.file_id
+            elif config.enabled:
+                try:
+                    p115_config = await self._config_service.get_115_config()
+                    if not p115_config.is_logged_in:
+                        raise RuntimeError("115 尚未登录")
+                    if p115_client is None:
+                        p115_client = await self._p115_service._load_p115_client_with_config(
+                            p115_config
                         )
-                        file_id = str(resolved_id)
-                    except Exception as exc:
-                        raise ValueError(f"无法访问 115 监控目录: {path}") from exc
+                    normalized = self._p115_service._normalize_virtual_path(path)
+                    resolved_id = await self._p115_service._resolve_directory_id(
+                        client=p115_client,
+                        path=normalized,
+                        file_id=None,
+                    )
+                    path = normalized
+                    existing = existing or existing_by_path.get(path)
+                    file_id = str(resolved_id)
+                except Exception as exc:
+                    raise ValueError(f"无法访问 115 监控目录: {path}") from exc
+            else:
+                path = path.rstrip("/") or "/115网盘"
+                existing = existing or existing_by_path.get(path)
+                if existing is not None:
+                    file_id = existing.file_id
+
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
 
             desired.append(
                 WatchedFolder(

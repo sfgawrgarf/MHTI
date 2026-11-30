@@ -3,6 +3,7 @@
  */
 import { ref, reactive, onUnmounted, computed } from 'vue'
 import { STORAGE_KEYS } from '@/config/constants'
+import { onAccessTokenRefreshed, refreshStoredAccessToken } from '@/shared/api/client'
 import type {
   JobProgress,
   NeedActionInfo,
@@ -31,6 +32,11 @@ interface WebSocketGlobalState {
   jobProgress: Map<string, JobProgress>
   pendingActions: Map<string, NeedActionInfo>
   handlers: Set<MessageHandler>
+  intentionalClose: boolean
+  authRefreshRetried: boolean
+  authRefreshInProgress: boolean
+  disconnectedDueToAuth: boolean
+  unsubscribeTokenRefresh?: () => void
 }
 
 declare global {
@@ -51,6 +57,10 @@ function getGlobalState(): WebSocketGlobalState {
       jobProgress: reactive(new Map()),
       pendingActions: reactive(new Map()),
       handlers: new Set(),
+      intentionalClose: false,
+      authRefreshRetried: false,
+      authRefreshInProgress: false,
+      disconnectedDueToAuth: false,
     }
   }
   return window.__WS_STATE__
@@ -85,12 +95,18 @@ const { throttledProgressUpdate, discardProgress } = createProgressThrottle((job
 const { scheduleHandlerNotification, discardHandlerNotifications } = createHandlerThrottle(notifyHandlers)
 
 /**
- * 连接 WebSocket
+ * 建立 WebSocket 连接（内部实现，可保留 4401 单次刷新重试状态）
  */
-function connect(): void {
+function connectInternal(isAuthRetry = false): void {
   // 防止重复连接：检查 OPEN 和 CONNECTING 状态
   if (state.ws?.readyState === WebSocket.OPEN || state.ws?.readyState === WebSocket.CONNECTING) {
     return
+  }
+
+  state.intentionalClose = false
+  if (!isAuthRetry) {
+    state.authRefreshRetried = false
+    state.disconnectedDueToAuth = false
   }
 
   // 无登录态不连接（服务端 token 鉴权必拒），避免未登录页反复重连；
@@ -107,32 +123,65 @@ function connect(): void {
   try {
     // 浏览器 WebSocket 无法携带 Authorization 头，token 经查询参数传递
     const url = `${WS_URL}?token=${encodeURIComponent(token)}`
-    state.ws = new WebSocket(url)
+    const ws = new WebSocket(url)
+    state.ws = ws
 
-    state.ws.onopen = () => {
+    ws.onopen = () => {
+      if (state.ws !== ws) return
       console.log('[WS] 连接成功')
       state.isConnected.value = true
+      state.authRefreshRetried = false
+      state.disconnectedDueToAuth = false
       startHeartbeat()
     }
 
-    state.ws.onclose = (event) => {
+    ws.onclose = (event) => {
+      if (state.ws !== ws) return
       console.log('[WS] 连接关闭', event.code)
+      state.ws = null
       state.isConnected.value = false
       state.clientId = null
       stopHeartbeat()
+      if (state.intentionalClose) {
+        return
+      }
       if (event.code === 4401) {
-        // 鉴权失败：token 无效/过期，不再重连（后续 HTTP 请求会触发登录跳转）
-        console.warn('[WS] 鉴权失败，停止重连')
+        if (state.authRefreshRetried) {
+          console.warn('[WS] 鉴权刷新重试后仍失败，停止重连')
+          state.disconnectedDueToAuth = true
+          return
+        }
+        state.authRefreshRetried = true
+        state.disconnectedDueToAuth = true
+        state.authRefreshInProgress = true
+        console.warn('[WS] 鉴权失败，尝试刷新 Token 后重连')
+        void refreshStoredAccessToken()
+          .then((refreshed) => {
+            state.authRefreshInProgress = false
+            if (state.intentionalClose) return
+            if (refreshed?.accessToken) {
+              state.disconnectedDueToAuth = false
+              connectInternal(true)
+            } else {
+              console.warn('[WS] 鉴权刷新失败，停止重连')
+            }
+          })
+          .catch((error) => {
+            state.authRefreshInProgress = false
+            console.warn('[WS] 鉴权刷新异常，停止重连:', error)
+          })
         return
       }
       scheduleReconnect()
     }
 
-    state.ws.onerror = (error) => {
+    ws.onerror = (error) => {
+      if (state.ws !== ws) return
       console.error('[WS] 连接错误:', error)
     }
 
-    state.ws.onmessage = (event) => {
+    ws.onmessage = (event) => {
+      if (state.ws !== ws) return
       try {
         const msg: WSMessage = JSON.parse(event.data)
         handleMessage(msg)
@@ -144,6 +193,28 @@ function connect(): void {
     console.error('[WS] 创建连接失败:', e)
     scheduleReconnect()
   }
+}
+
+/**
+ * 连接 WebSocket
+ */
+function connect(): void {
+  connectInternal(false)
+}
+
+/**
+ * 外部 Token 刷新成功后触发：若此前因鉴权断开，则立即恢复实时通道
+ */
+export function reconnectOnTokenRefresh(): void {
+  if (state.intentionalClose || state.authRefreshInProgress || !state.disconnectedDueToAuth) {
+    return
+  }
+  connect()
+}
+
+if (typeof onAccessTokenRefreshed === 'function') {
+  state.unsubscribeTokenRefresh?.()
+  state.unsubscribeTokenRefresh = onAccessTokenRefreshed(reconnectOnTokenRefresh)
 }
 
 /**
@@ -303,9 +374,10 @@ function stopHeartbeat(): void {
  * 安排重连
  */
 function scheduleReconnect(): void {
-  if (state.reconnectTimer) return
+  if (state.intentionalClose || state.reconnectTimer) return
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = null
+    if (state.intentionalClose) return
     console.log('[WS] 尝试重连...')
     connect()
   }, RECONNECT_DELAY)
@@ -315,12 +387,20 @@ function scheduleReconnect(): void {
  * 断开连接
  */
 function disconnect(): void {
+  state.intentionalClose = true
+  state.authRefreshRetried = false
+  state.authRefreshInProgress = false
+  state.disconnectedDueToAuth = false
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer)
     state.reconnectTimer = null
   }
   stopHeartbeat()
   if (state.ws) {
+    state.ws.onopen = null
+    state.ws.onclose = null
+    state.ws.onerror = null
+    state.ws.onmessage = null
     state.ws.close()
     state.ws = null
   }
@@ -367,6 +447,7 @@ export function useWebSocket() {
     // 方法
     connect,
     disconnect,
+    reconnectOnTokenRefresh,
     subscribe,
     unsubscribe,
     sendUserAction,

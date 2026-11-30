@@ -158,8 +158,7 @@ const clearFilters = () => {
 /** 配置弹窗：可见状态 + 保存（草稿交回父组件后才提交，成功才关弹窗，失败保留已填内容） */
 const configModalVisible = ref(false)
 const handleConfigSave = async (draft: LogConfig) => {
-  Object.assign(config.value, draft)
-  await saveConfig()
+  await saveConfig(draft)
   if (!configSaveError.value) configModalVisible.value = false
 }
 

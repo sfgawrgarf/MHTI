@@ -1,6 +1,7 @@
 """Rename service for organizing video files."""
 
 import logging
+import os
 import shutil
 from pathlib import Path
 
@@ -33,6 +34,21 @@ class RenameService:
     def __init__(self, template_service: TemplateService | None = None) -> None:
         """Initialize the rename service."""
         self._template_service = template_service or TemplateService()
+
+    @staticmethod
+    def _is_same_filesystem_entry(source_path: Path, dest_path: Path) -> bool:
+        """Return whether source and destination refer to the same filesystem entry."""
+        if dest_path == source_path:
+            return True
+        if source_path.is_symlink() or dest_path.is_symlink():
+            try:
+                return os.path.samestat(os.lstat(source_path), os.lstat(dest_path))
+            except OSError:
+                return False
+        try:
+            return os.path.samefile(source_path, dest_path)
+        except OSError:
+            return False
 
     def preview_rename(
         self,
@@ -118,16 +134,30 @@ class RenameService:
     ) -> Path:
         """Resolve the final local destination without publishing the media."""
         preview = self.preview_rename(request, allow_staged_source=allow_staged_source)
-        source_path = Path(request.source_path)
-        dest_path = Path(preview.dest_path)
+        if is_p115_virtual_path(preview.dest_path):
+            return Path(preview.dest_path)
+
+        dest_path = validate_output_entry(Path(preview.dest_path))
+        source_path: Path | None = None
+        if not is_p115_virtual_path(preview.source_path):
+            if allow_staged_source:
+                try:
+                    source_path = validate_internal_staging_path(preview.source_path)
+                except PathSecurityError:
+                    source_path = validate_media_path(preview.source_path)
+            else:
+                source_path = validate_media_path(preview.source_path)
+
+        same_entry = (
+            source_path is not None
+            and self._is_same_filesystem_entry(source_path, dest_path)
+        )
         if (
             request.conflict_action == "rename"
-            and dest_path != source_path
+            and not same_entry
             and (dest_path.exists() or dest_path.is_symlink())
         ):
-            dest_path = self._next_available_path(dest_path)
-        if not is_p115_virtual_path(str(dest_path)):
-            dest_path = validate_output_entry(dest_path)
+            dest_path = validate_output_entry(self._next_available_path(dest_path))
         return dest_path
 
     def execute_rename(
@@ -146,7 +176,9 @@ class RenameService:
         Returns:
             Result of the rename operation.
         """
-        if is_p115_virtual_path(request.source_path):
+        if is_p115_virtual_path(request.source_path) or (
+            request.output_dir is not None and is_p115_virtual_path(request.output_dir)
+        ):
             return RenameResult(
                 source_path=request.source_path,
                 dest_path="",
@@ -169,8 +201,14 @@ class RenameService:
                         require_file=True,
                     )
             else:
-                source_path = validate_scrape_source(
-                    request.source_path, request.link_mode,
+                validate_scrape_source(
+                    request.source_path,
+                    request.link_mode,
+                    must_exist=True,
+                    require_file=True,
+                )
+                source_path = validate_media_path(
+                    request.source_path,
                     must_exist=True,
                     require_file=True,
                 )
@@ -200,7 +238,7 @@ class RenameService:
                 request,
                 allow_staged_source=allow_staged_source,
             )
-        except PathSecurityError as exc:
+        except (PathSecurityError, ValueError) as exc:
             return RenameResult(
                 source_path=str(source_path),
                 dest_path="",
@@ -210,17 +248,24 @@ class RenameService:
         dest_path = Path(destination_override) if destination_override is not None else Path(preview.dest_path)
         dest_folder = dest_path.parent
 
-        if not is_p115_virtual_path(str(dest_path)):
-            try:
-                dest_path = validate_output_entry(dest_path)
-                dest_folder = dest_path.parent
-            except PathSecurityError as exc:
-                return RenameResult(
-                    source_path=str(source_path),
-                    dest_path=str(dest_path),
-                    success=False,
-                    error=str(exc),
-                )
+        if is_p115_virtual_path(str(dest_path)):
+            return RenameResult(
+                source_path=str(source_path),
+                dest_path="",
+                success=False,
+                error="115 虚拟路径必须通过存储提供方执行整理",
+            )
+
+        try:
+            dest_path = validate_output_entry(dest_path)
+            dest_folder = dest_path.parent
+        except PathSecurityError as exc:
+            return RenameResult(
+                source_path=str(source_path),
+                dest_path=str(dest_path),
+                success=False,
+                error=str(exc),
+            )
 
         logger.info("execute_rename: 目标文件夹 = %s", safe_log_value(dest_folder))
         logger.info("execute_rename: 目标路径 = %s", safe_log_value(dest_path))
@@ -238,9 +283,12 @@ class RenameService:
             # A conflict is safe-by-default. Only an explicit user action may
             # replace the target or select the next available filename.
             target_exists = dest_path.exists() or dest_path.is_symlink()
-            if target_exists and dest_path != source_path:
+            same_entry = target_exists and self._is_same_filesystem_entry(
+                source_path, dest_path
+            )
+            if target_exists and not same_entry:
                 if request.conflict_action == "rename" and destination_override is None:
-                    dest_path = self._next_available_path(dest_path)
+                    dest_path = validate_output_entry(self._next_available_path(dest_path))
                     logger.info("目标文件已存在，使用重命名目标: %s", safe_log_value(dest_path))
                 elif request.conflict_action == "overwrite":
                     if dest_path.is_dir() and not dest_path.is_symlink():
@@ -421,11 +469,11 @@ class RenameService:
             List of created directories.
         """
         created_dirs = []
-        base_path = Path(output_dir)
+        base_path = validate_media_path(output_dir)
 
         # Sanitize title
         safe_title = self._template_service.sanitize_filename(title)
-        series_path = base_path / safe_title
+        series_path = validate_media_path(str(base_path / safe_title))
 
         # Create series folder
         series_path.mkdir(parents=True, exist_ok=True)
@@ -435,7 +483,7 @@ class RenameService:
         if seasons:
             for season_num in seasons:
                 season_folder = f"Season {season_num:02d}"
-                season_path = series_path / season_folder
+                season_path = validate_media_path(str(series_path / season_folder))
                 season_path.mkdir(exist_ok=True)
                 created_dirs.append(str(season_path))
 

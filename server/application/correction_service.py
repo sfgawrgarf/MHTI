@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -29,7 +30,13 @@ def _save_snapshot(job_id: str, history_id: str, paths: list[str]) -> Path:
     BACKUP_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if BACKUP_ROOT.is_symlink() or not BACKUP_ROOT.resolve().is_relative_to(DATA_DIR.resolve()):
         raise ValueError("纠正备份目录不能是外部软链接")
-    directory = BACKUP_ROOT / job_id
+    if not job_id or job_id in (".", "..") or "/" in job_id or "\\" in job_id or "\x00" in job_id:
+        raise ValueError("无效的任务 ID")
+    backup_root_text = os.path.normpath(str(BACKUP_ROOT.resolve()))
+    directory_text = os.path.normpath(os.path.join(backup_root_text, job_id))
+    if not directory_text.startswith(f"{backup_root_text}{os.sep}"):
+        raise ValueError("纠正备份目录越界")
+    directory = Path(directory_text)
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink():
         raise ValueError("纠正备份目录不能是软链接")

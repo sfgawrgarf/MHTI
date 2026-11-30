@@ -11,7 +11,7 @@
  * 同时去掉了所有入场动画与卡片错峰延迟：首屏动画除了拖慢信息到达没有别的效果，
  * 且叠加上骨架屏切换会让画面连续跳动两次。
  */
-import { computed, onMounted } from 'vue'
+import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton, NIcon } from 'naive-ui'
 import { AddOutline } from '@vicons/ionicons5'
@@ -27,7 +27,7 @@ import HomeRecentTasks from '@/modules/home/components/HomeRecentTasks.vue'
 import PageContainer from '@/shared/components/base/PageContainer.vue'
 
 const router = useRouter()
-const { loading, totalTasks, successCount, failedCount, recentTasks, weeklyStats, refresh } =
+const { loading, totalTasks, successCount, failedCount, recentTasks, weeklyStats } =
   useHomeStats()
 
 const ringSize = useResponsiveValue({ mobile: 92, tablet: 100, desktop: 108 })
@@ -47,8 +47,6 @@ const ringData = computed(() => [
 
 const goTo = (path: string) => router.push(path)
 const goToDetail = (record: HistoryRecord) => router.push(`/history/${record.id}`)
-
-onMounted(refresh)
 </script>
 
 <template>

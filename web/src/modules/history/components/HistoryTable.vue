@@ -18,6 +18,7 @@ import { computed, h } from 'vue'
 import { NButton, NDataTable, type DataTableColumns } from 'naive-ui'
 import type { HistoryRecord } from '@/modules/history/types'
 import {
+  canRescrapeRecord,
   formatDuration,
   episodeLabel,
   formatTime,
@@ -165,17 +166,19 @@ const columns = computed<DataTableColumns<HistoryRecord>>(() => {
                 { default: () => '处理' },
               )
             : null,
-          h(
-            NButton,
-            {
-              size: 'tiny',
-              quaternary: true,
-              disabled: props.busyId === row.id,
-              'aria-label': `按 TMDB ID 重刮 #${row.display_id}`,
-              onClick: stop(() => emit('rescape', row)),
-            },
-            { default: () => '重刮' },
-          ),
+          canRescrapeRecord(row)
+            ? h(
+                NButton,
+                {
+                  size: 'tiny',
+                  quaternary: true,
+                  disabled: props.busyId === row.id,
+                  'aria-label': `按 TMDB ID 重刮 #${row.display_id}`,
+                  onClick: stop(() => emit('rescape', row)),
+                },
+                { default: () => '重刮' },
+              )
+            : null,
           h(RecordActions, {
             record: row,
             busy: props.busyId === row.id,

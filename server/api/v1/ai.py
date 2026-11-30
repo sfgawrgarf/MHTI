@@ -152,6 +152,15 @@ async def preview_version(
 
 @router.post("/versions/record", response_model=VersionPreview)
 async def record_version(request: VersionRecordRequest) -> VersionPreview:
+    if request.target_path:
+        from server.common.path_security import PathSecurityError, validate_media_path
+        from server.models.storage import is_p115_virtual_path
+
+        if not is_p115_virtual_path(request.target_path):
+            try:
+                validate_media_path(request.target_path)
+            except PathSecurityError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
     return await MediaIdentityService().record(
         file_path=request.file_path,
         target_path=request.target_path,

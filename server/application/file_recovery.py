@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 def _finish_move(record):
     """Publication is committed; remove only the original entry we recorded."""
-    if record['mode'] != 'move' or record['source'] == record['destination']:
+    if record['mode'] != 'move' or record['source'] == record['destination'] or record.get('ephemeral_source'):
         return
     source = Path(record['source'])
     from server.common.path_security import validate_media_path
@@ -138,7 +138,7 @@ async def _reconcile_job(service, job_id, records):
                 outputs.append(item)
             elif item['phase'] in {'published', 'complete'}:
                 raise journal.RecoveryConflict(f"已发布产物身份发生变化: {item['destination']}")
-            elif item['phase'] in {'copying', 'prepared'}:
+            elif item['phase'] in {'copying', 'prepared'} and not item.get('ephemeral_source'):
                 available = journal.signature(Path(item['source'])) == item['source_signature']
                 if not available:
                     # A failed retry may already have restored its staged input.
@@ -167,6 +167,7 @@ async def _reconcile_job(service, job_id, records):
             await ScrapedFileService(db_path=service.db_path).register_output(
                 history_record_id=history_id,
                 source_path='' if job.continuation_history_id else job.file_path,
+                fallback_source_path=job.file_path,
                 source_signature=(output.get('source_signature') if job.file_path == output['source'] else None),
                 target_signature=output['payload_signature'],
                 target_path=output['destination'], tmdb_id=data.get('tmdb_id') or job.correction_tmdb_id or record.tmdb_id,
@@ -190,8 +191,14 @@ async def _reconcile_job(service, job_id, records):
                                                expected_job_id=job_id):
                 raise journal.RecoveryConflict("云端产物的历史归属已变化")
         if outputs or cloud:
+            promote_local_failure = (
+                bool(outputs)
+                and not rollback
+                and job.status in {ScrapeJobStatus.FAILED, ScrapeJobStatus.TIMEOUT}
+            )
             if (cloud and job.status != ScrapeJobStatus.SUCCESS or job.status in {ScrapeJobStatus.RUNNING, ScrapeJobStatus.PENDING}
-                    or (job.status == ScrapeJobStatus.SUCCESS and not committed)):
+                    or (job.status == ScrapeJobStatus.SUCCESS and not committed)
+                    or promote_local_failure):
                 # History success can precede the final job/correction commit.
                 # Finish that interrupted transaction after verifying outputs.
                 changed = await history.update_record(history_id, status=TaskStatus.SUCCESS, error_message='',
@@ -300,9 +307,27 @@ async def reconcile_file_operations(service, job_id=None):
                 await asyncio.wait_for(provider.restore_interrupted_move(record), timeout=20)
             except Exception as exc:
                 logger.warning("115 移动恢复待确认: %s", exc)
-                if record.get('owner'):
-                    await service.update_job(record['owner'], status=ScrapeJobStatus.PENDING_ACTION,
-                                             error_message="115 移动结果待确认，保留恢复记录")
+                if service is not None and record.get('owner'):
+                    owner_id = record['owner']
+                    message = "115 移动结果待确认，保留恢复记录"
+                    await service.update_job(
+                        owner_id,
+                        status=ScrapeJobStatus.PENDING_ACTION,
+                        finished_at=datetime.now(),
+                        error_message=message,
+                    )
+                    job = await service.get_job(owner_id)
+                    history_id = (job.history_record_id or job.continuation_history_id) if job else None
+                    if history_id:
+                        from server.application.history_service import HistoryService
+
+                        await HistoryService(db_path=service.db_path).update_record(
+                            history_id,
+                            status=TaskStatus.PENDING_ACTION,
+                            error_message=message,
+                            conflict_type=HistoryConflictType.FILE_CONFLICT,
+                            expected_job_id=owner_id,
+                        )
         elif not record.get('owner') and record.get('cloud_published'):
             await run_file_io(reconcile_direct, [record])
         elif record.get('owner') and record['kind'] != 'cloud_copy_pending':

@@ -22,6 +22,7 @@ VALID = {
     "skipped",
     "pending_action",
     "replaced",
+    "deleted",
 }
 
 
@@ -36,7 +37,9 @@ def main() -> int:
             """SELECT sj.id, sj.status, hr.status, sj.history_record_id
                FROM scrape_jobs sj JOIN history_records hr
                  ON hr.id = sj.history_record_id
-               WHERE sj.status != hr.status"""
+               WHERE sj.status != hr.status
+                 AND sj.status != 'replaced'
+                 AND (hr.scrape_job_id = sj.id OR hr.scrape_job_id IS NULL)"""
         ).fetchall()
         missing = db.execute(
             """SELECT id, status FROM scrape_jobs
@@ -56,8 +59,15 @@ def main() -> int:
         if invalid:
             raise SystemExit(f"refusing unknown history statuses: {invalid!r}")
         db.executemany(
-            "UPDATE scrape_jobs SET status = ?, finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP) WHERE id = ?",
-            [(history_status, job_id) for job_id, _, history_status, _ in rows],
+            """UPDATE scrape_jobs
+               SET status = ?,
+                   finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP),
+                   output_committed_at = CASE
+                       WHEN ? = 'success' THEN COALESCE(output_committed_at, CURRENT_TIMESTAMP)
+                       ELSE output_committed_at
+                   END
+               WHERE id = ?""",
+            [(history_status, history_status, job_id) for job_id, _, history_status, _ in rows],
         )
         db.commit()
         print(f"reconciled {len(rows)} jobs")

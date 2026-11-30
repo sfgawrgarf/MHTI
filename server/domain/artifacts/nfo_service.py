@@ -1,6 +1,7 @@
 """NFO generation service for Jellyfin/Emby compatibility."""
 
 import json
+import re
 import secrets
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
@@ -11,6 +12,14 @@ from server.models.nfo import EpisodeNFO, SeasonNFO, TVShowNFO
 from server.models.tmdb import TMDBEpisode, TMDBSeason, TMDBSeries
 
 XML_DECLARATION = '<?xml version="1.0" encoding="utf-8" standalone="yes"?>'
+_INVALID_XML_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]"
+)
+
+
+def _strip_invalid_xml_chars(text: str) -> str:
+    """Remove characters that are illegal in XML 1.0 documents."""
+    return _INVALID_XML_CHAR_RE.sub("", text)
 
 
 class NFOService:
@@ -20,6 +29,19 @@ class NFOService:
     def _field_enabled(fields: Mapping[str, bool] | None, name: str) -> bool:
         """Return whether an optional NFO field should be emitted."""
         return fields is None or fields.get(name, True)
+
+    @staticmethod
+    def _sanitize_tree(elem: ET.Element) -> None:
+        """Strip XML 1.0 illegal characters from all text/tail/attribute values in place."""
+        for node in elem.iter():
+            if node.text is not None:
+                node.text = _strip_invalid_xml_chars(node.text)
+            if node.tail is not None:
+                node.tail = _strip_invalid_xml_chars(node.tail)
+            if node.attrib:
+                for key, val in list(node.attrib.items()):
+                    if isinstance(val, str):
+                        node.attrib[key] = _strip_invalid_xml_chars(val)
 
     def _prettify(self, elem: ET.Element) -> str:
         """
@@ -31,6 +53,7 @@ class NFOService:
         Returns:
             Pretty-printed XML string with declaration.
         """
+        self._sanitize_tree(elem)
         rough_string = ET.tostring(elem, encoding="unicode")
         reparsed = minidom.parseString(rough_string)
         # Get pretty XML without the default declaration
@@ -53,6 +76,7 @@ class NFOService:
         Returns:
             Pretty-printed XML string with CDATA sections.
         """
+        self._sanitize_tree(elem)
         # ElementTree/minidom do not provide native CDATA nodes. Replace the
         # selected text with a collision-resistant placeholder before
         # pretty-printing so that already-escaped ``&``/``<`` sequences are
@@ -86,7 +110,7 @@ class NFOService:
         for placeholder, _child, text in placeholders:
             # ``]]>`` terminates a CDATA section, so split it into adjacent
             # sections while preserving the original parsed text.
-            cdata_text = text.replace("]]>", "]]]]><![CDATA[>")
+            cdata_text = _strip_invalid_xml_chars(text).replace("]]>", "]]]]><![CDATA[>")
             result = result.replace(
                 f">{placeholder}<",
                 f"><![CDATA[{cdata_text}]]><",
@@ -98,7 +122,7 @@ class NFOService:
         if text is None:
             return ""
         # XML special characters are handled by ElementTree automatically
-        return text
+        return _strip_invalid_xml_chars(text)
 
     def _add_element(
         self,
@@ -107,10 +131,12 @@ class NFOService:
         text: str | None,
     ) -> ET.Element | None:
         """Add child element if text is not None/empty."""
-        if text is not None and str(text).strip():
-            elem = ET.SubElement(parent, tag)
-            elem.text = str(text)
-            return elem
+        if text is not None:
+            cleaned = _strip_invalid_xml_chars(str(text))
+            if cleaned.strip():
+                elem = ET.SubElement(parent, tag)
+                elem.text = cleaned
+                return elem
         return None
 
     def generate_tvshow_nfo(
@@ -130,12 +156,13 @@ class NFOService:
         root = ET.Element("tvshow")
 
         # plot 和 outline 使用 CDATA
-        if self._field_enabled(fields, "plot") and data.plot:
+        cleaned_plot = _strip_invalid_xml_chars(data.plot) if data.plot else ""
+        if self._field_enabled(fields, "plot") and cleaned_plot:
             plot_elem = ET.SubElement(root, "plot")
-            plot_elem.text = data.plot
-        if self._field_enabled(fields, "outline") and data.plot:
+            plot_elem.text = cleaned_plot
+        if self._field_enabled(fields, "outline") and cleaned_plot:
             outline_elem = ET.SubElement(root, "outline")
-            outline_elem.text = data.plot
+            outline_elem.text = cleaned_plot
 
         # lockdata
         self._add_element(root, "lockdata", "false")

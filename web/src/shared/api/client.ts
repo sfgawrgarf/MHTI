@@ -23,6 +23,24 @@ export interface AccessTokenRefreshResult {
 }
 
 let refreshPromise: Promise<AccessTokenRefreshResult | null> | null = null
+const tokenRefreshListeners = new Set<() => void>()
+
+export function onAccessTokenRefreshed(listener: () => void): () => void {
+  tokenRefreshListeners.add(listener)
+  return () => {
+    tokenRefreshListeners.delete(listener)
+  }
+}
+
+function notifyAccessTokenRefreshed(): void {
+  tokenRefreshListeners.forEach((listener) => {
+    try {
+      listener()
+    } catch (e) {
+      console.error('[API] Token 刷新监听回调失败:', e)
+    }
+  })
+}
 
 function normalizeBaseUrl(value: string): string {
   const normalized = value.trim().replace(/\/+$/, '')
@@ -122,9 +140,16 @@ async function refreshAccessToken(): Promise<AccessTokenRefreshResult | null> {
 
 export function refreshStoredAccessToken(): Promise<AccessTokenRefreshResult | null> {
   if (!refreshPromise) {
-    refreshPromise = refreshAcrossTabs().finally(() => {
-      refreshPromise = null
-    })
+    refreshPromise = refreshAcrossTabs()
+      .then((result) => {
+        if (result?.accessToken) {
+          notifyAccessTokenRefreshed()
+        }
+        return result
+      })
+      .finally(() => {
+        refreshPromise = null
+      })
   }
   return refreshPromise
 }
@@ -154,6 +179,10 @@ async function refreshAcrossTabs(): Promise<AccessTokenRefreshResult | null> {
 
 type SessionRequest = InternalAxiosRequestConfig & { _retry?: boolean; authSession?: string | null }
 
+// 跳过认证相关接口
+const AUTH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/status']
+const AUTH_LOGIN_REGISTER_PATHS = ['/auth/login', '/auth/register']
+
 // 请求拦截器
 api.interceptors.request.use(
   async (config: SessionRequest) => {
@@ -162,9 +191,7 @@ api.interceptors.request.use(
       throw new Error('登录会话已变更，请重新操作')
     }
     config.authSession = session
-    // 跳过认证相关接口
-    const authPaths = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/status']
-    if (authPaths.some((path) => config.url?.includes(path))) {
+    if (AUTH_PATHS.some((path) => config.url?.includes(path))) {
       const token = getToken()
       if (token && !config.url?.includes('/auth/refresh')) {
         config.headers.Authorization = `Bearer ${token}`
@@ -205,6 +232,10 @@ api.interceptors.response.use(
 
     // 401 未授权处理
     if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
+      // 登录 / 注册接口本身的 401 不触发刷新、重试或清空当前会话
+      if (AUTH_LOGIN_REGISTER_PATHS.some((path) => originalRequest.url?.includes(path))) {
+        return Promise.reject(error)
+      }
       if (originalRequest.authSession !== localStorage.getItem(SESSION_ID_KEY)) return Promise.reject(error)
       // 如果是 refresh 接口失败，清除 token 并跳转登录
       if (originalRequest.url?.includes('/auth/refresh')) {

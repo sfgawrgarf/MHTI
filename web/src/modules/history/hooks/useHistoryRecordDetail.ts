@@ -32,6 +32,8 @@ export function useHistoryRecordDetail() {
   const { isConnected, subscribe, unsubscribe, registerHandler, unregisterHandler } = useWebSocket()
 
   const subscribed = ref(false)
+  let subscribedRecordId: string | null = null
+  let loadGeneration = 0
   const recordId = computed(() => route.params.id as string)
 
   // 是否需要实时更新（运行中或待处理状态）
@@ -111,23 +113,32 @@ export function useHistoryRecordDetail() {
   }
 
   /** 订阅当前记录的 WebSocket 更新 */
-  const subscribeToRecord = () => {
-    if (subscribed.value || !isConnected.value) return
+  const subscribeToRecord = (targetId: string = recordId.value) => {
+    if (!targetId || !isConnected.value) return
+    if (subscribed.value && subscribedRecordId === targetId) return
+    if (subscribed.value && subscribedRecordId && subscribedRecordId !== targetId) {
+      unsubscribe([subscribedRecordId])
+    }
 
-    subscribe([recordId.value])
+    subscribe([targetId])
     registerHandler(handleWSMessage)
     subscribed.value = true
-    console.log('[HistoryDetail] 已订阅记录:', recordId.value)
+    subscribedRecordId = targetId
+    console.log('[HistoryDetail] 已订阅记录:', targetId)
   }
 
   /** 取消订阅 */
-  const unsubscribeFromRecord = () => {
-    if (!subscribed.value) return
+  const unsubscribeFromRecord = (targetId?: string) => {
+    const idToUnsubscribe = targetId ?? subscribedRecordId ?? recordId.value
+    if (!subscribed.value && !targetId) return
 
-    unsubscribe([recordId.value])
+    if (idToUnsubscribe && (subscribed.value || targetId)) {
+      unsubscribe([idToUnsubscribe])
+    }
     unregisterHandler(handleWSMessage)
     subscribed.value = false
-    console.log('[HistoryDetail] 已取消订阅记录:', recordId.value)
+    subscribedRecordId = null
+    console.log('[HistoryDetail] 已取消订阅记录:', idToUnsubscribe)
   }
 
   /**
@@ -150,24 +161,30 @@ export function useHistoryRecordDetail() {
 
   // 加载记录详情
   const loadRecord = async (showLoading = true) => {
+    const generation = ++loadGeneration
+    const targetId = recordId.value
+    if (!targetId) return
+
     if (showLoading) loading.value = true
     loadError.value = ''
     notFound.value = false
     try {
-      const newRecord = await historyApi.getRecord(recordId.value)
+      const newRecord = await historyApi.getRecord(targetId)
+      if (generation !== loadGeneration || targetId !== recordId.value) return
       record.value = newRecord
 
       // 如果是 running 或 pending_action 状态，订阅 WebSocket 更新
       if (newRecord.status === 'running' || newRecord.status === 'pending_action') {
-        subscribeToRecord()
+        subscribeToRecord(targetId)
       } else {
         unsubscribeFromRecord()
       }
     } catch (error) {
+      if (generation !== loadGeneration || targetId !== recordId.value) return
       loadError.value = describeError(error)
       console.error(error)
     } finally {
-      loading.value = false
+      if (generation === loadGeneration) loading.value = false
     }
   }
 
@@ -176,12 +193,31 @@ export function useHistoryRecordDetail() {
     console.log('[HistoryDetail] WebSocket 重连，恢复订阅')
     // 重置订阅状态以便重新订阅
     subscribed.value = false
+    subscribedRecordId = null
     if (needsRealtime.value) {
       subscribeToRecord()
     }
     // 刷新数据以同步状态
     await loadRecord(false)
   }
+
+  // 路由切换记录 ID 时：退订旧记录、清空实时日志并重新加载
+  watch(recordId, (newId, oldId) => {
+    if (newId === oldId) return
+    if (oldId) {
+      if (subscribed.value || subscribedRecordId === oldId) {
+        unsubscribeFromRecord(oldId)
+      } else {
+        unsubscribe([oldId])
+        unregisterHandler(handleWSMessage)
+      }
+    }
+    realtimeLogs.value = []
+    record.value = null
+    if (newId) {
+      void loadRecord()
+    }
+  })
 
   // 监听连接状态变化，实现断线重连恢复
   watch(isConnected, async (connected, wasConnected) => {
@@ -195,6 +231,7 @@ export function useHistoryRecordDetail() {
   onMounted(loadRecord)
 
   onUnmounted(() => {
+    loadGeneration++
     unsubscribeFromRecord()
   })
 

@@ -139,6 +139,7 @@ class HistoryRepository(BaseRepository):
     ) -> int:
         """插入历史记录，返回分配的 display_id。"""
         async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
             # 获取下一个 display_id
             cursor = await db.execute(
                 "SELECT COALESCE(MAX(display_id), 0) + 1 FROM history_records"
@@ -675,6 +676,7 @@ class HistoryRepository(BaseRepository):
         episode_still_url: str | None,
         episode_air_date: str | None,
     ) -> None:
+        now_iso = datetime.now().isoformat()
         async with self._connect() as db:
             await db.execute(
                 """UPDATE history_records SET
@@ -695,8 +697,11 @@ class HistoryRepository(BaseRepository):
             await db.execute(
                 """UPDATE scrape_jobs
                    SET status = ?, error_message = NULL,
-                       finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
-                   WHERE history_record_id = ?""",
-                (TaskStatus.SUCCESS.value, record_id),
+                       finished_at = COALESCE(finished_at, ?)
+                   WHERE history_record_id = ?
+                     AND status != 'replaced'
+                     AND (id = (SELECT scrape_job_id FROM history_records WHERE id = ?)
+                          OR (SELECT scrape_job_id FROM history_records WHERE id = ?) IS NULL)""",
+                (TaskStatus.SUCCESS.value, now_iso, record_id, record_id, record_id),
             )
             await db.commit()

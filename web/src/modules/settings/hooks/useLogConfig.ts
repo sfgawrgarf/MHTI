@@ -21,12 +21,19 @@ export function useLogConfig() {
     realtime_enabled: true,
   })
 
+  let pendingConfig: LogConfig | null = null
+
   const load = async () => {
     config.value = await logsApi.getLogConfig()
   }
 
   const save = async () => {
-    config.value = await logsApi.updateLogConfig(config.value)
+    const payload = pendingConfig ?? config.value
+    try {
+      config.value = await logsApi.updateLogConfig(payload)
+    } finally {
+      pendingConfig = null
+    }
   }
 
   const { loading, saving, loadError, saveError, reload, submit } = useSettingsForm({
@@ -35,6 +42,16 @@ export function useLogConfig() {
     successText: '日志配置已保存',
   })
 
+  const saveConfig = async (nextConfig?: LogConfig) => {
+    if (saving.value) return
+    pendingConfig = nextConfig ? { ...nextConfig } : null
+    try {
+      await submit()
+    } finally {
+      pendingConfig = null
+    }
+  }
+
   return {
     configLoading: loading,
     configSaving: saving,
@@ -42,6 +59,6 @@ export function useLogConfig() {
     loadError,
     saveError,
     loadConfig: reload,
-    saveConfig: submit,
+    saveConfig,
   }
 }

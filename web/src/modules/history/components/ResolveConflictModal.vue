@@ -66,6 +66,7 @@ const {
   () => props.record,
   () => handleSubmit(),
   () => parsedSeasonEpisode.value,
+  embyAction,
 )
 
 // conflict_data 解析（6 个 computed，见 useConflictRecordData）
@@ -113,6 +114,7 @@ const { loading, handleSubmit } = useConflictSubmit({
   embyStep,
   fileAction,
   embyAction,
+  embyConflictInfo: () => embyConflictInfo.value,
   onSuccess: () => emit('success'),
 })
 

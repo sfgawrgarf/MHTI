@@ -21,6 +21,8 @@ _MANUAL_JOBS_DDL = """
         link_mode INTEGER NOT NULL DEFAULT 2,
         delete_empty_parent INTEGER DEFAULT 1,
         config_reuse_id INTEGER,
+        config_reuse_key TEXT,
+        selected_files TEXT,
         source TEXT DEFAULT 'manual',
         advanced_settings TEXT,
         scan_locator TEXT,

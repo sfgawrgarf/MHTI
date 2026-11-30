@@ -31,14 +31,13 @@ const {
   currentPath,
   parentPath,
   currentProvider,
-  currentFileId,
   enterDirectory,
+  navigateTo,
   goUp,
   buildLocator,
   reset,
   directories,
   providerTag,
-  loadDirectory,
 } = useFolderBrowser({
   onError: (error: unknown) => {
     console.error('加载目录失败:', error)
@@ -47,19 +46,6 @@ const {
     selectedPath.value = response.current_path
   },
 })
-
-/** 面包屑跳转：根与 115 根层级有特殊约定，其余按当前 provider 原样加载 */
-function goToPath(path: string) {
-  if (path === '') {
-    loadDirectory('', 'local', null)
-    return
-  }
-  if (path === '/115网盘') {
-    loadDirectory('/115网盘', '115', '0')
-    return
-  }
-  loadDirectory(path, currentProvider.value, currentFileId.value)
-}
 
 function handleClose() {
   emit('update:show', false)
@@ -108,7 +94,7 @@ watch(
           :current-provider="currentProvider"
           :directories="directories"
           :selected-path="selectedPath"
-          @navigate="goToPath"
+          @navigate="navigateTo"
           @up="goUp"
           @enter="(entry: DirectoryEntry) => enterDirectory(entry)"
         />

@@ -446,8 +446,13 @@ class TMDBService:
                 if response.status_code != 200:
                     return None, f"TMDB 返回 HTTP {response.status_code}，无法判断 R18 状态"
 
-                results = response.json().get("results", [])
-                if any(item.get("adult") for item in results):
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid TMDB adult probe response")
+                results = payload.get("results", [])
+                if not isinstance(results, list):
+                    raise ValueError("Invalid TMDB adult probe results")
+                if any(isinstance(item, dict) and item.get("adult") for item in results):
                     return True, f"已开启（关键词「{keyword}」命中成人内容）"
                 if results:
                     probed_keywords += 1
@@ -464,6 +469,12 @@ class TMDBService:
             return None, "检测超时，请检查网络或代理设置"
         except TMDBConnectionError as e:
             return None, f"检测失败：{e}"
+        except TMDBInvalidCredentialsError:
+            return None, "API Token 无效或已过期，无法判断 R18 状态"
+        except TMDBError as e:
+            return None, f"检测失败：{e.message}"
+        except ValueError:
+            return None, "TMDB 返回的数据格式无效，无法判断 R18 状态"
 
     async def refresh_token_status(self) -> ApiTokenStatus:
         """
@@ -587,6 +598,9 @@ class TMDBService:
         Returns:
             TMDBSeries with full details, or None if not found.
         """
+        if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id < 1:
+            raise ValueError("tmdb_id must be a positive integer")
+
         if language is None:
             language = await self._get_language()
 
@@ -684,6 +698,15 @@ class TMDBService:
         Returns:
             TMDBSeason with episodes, or None if not found.
         """
+        if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, int) or tmdb_id < 1:
+            raise ValueError("tmdb_id must be a positive integer")
+        if (
+            isinstance(season_number, bool)
+            or not isinstance(season_number, int)
+            or season_number < 0
+        ):
+            raise ValueError("season_number must be a non-negative integer")
+
         if language is None:
             language = await self._get_language()
 

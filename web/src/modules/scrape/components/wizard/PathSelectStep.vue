@@ -79,12 +79,40 @@ const handleFolderLocator = (locator: StorageLocator) => {
   }
 }
 
+// 手动编辑或清空路径时同步清空对应 locator，避免残留旧的 115 定位信息
+const handleScanPathInput = (value: string) => {
+  emit('update:scanPath', value)
+  emit('update:scanLocator', null)
+}
+
+const handleTargetFolderInput = (value: string) => {
+  emit('update:targetFolder', value)
+  emit('update:targetLocator', null)
+}
+
+const handleMetadataDirInput = (value: string) => {
+  emit('update:metadataDir', value)
+  emit('update:metadataLocator', null)
+}
+
 // 从监控目录快速填充
-const handleWatchedFolderSelect = (path: string) => {
+const handleWatchedFolderSelect = (path: string | null) => {
+  if (!path) {
+    emit('update:scanPath', '')
+    emit('update:scanLocator', null)
+    return
+  }
   emit('update:scanPath', path)
   const folder = props.watchedFolders.find(f => f.path === path)
+  emit(
+    'update:scanLocator',
+    folder?.provider === '115'
+      ? { provider: '115', path: folder.path, file_id: folder.file_id ?? null, is_dir: true }
+      : null,
+  )
   if (folder?.output_dir) {
     emit('update:targetFolder', folder.output_dir)
+    emit('update:targetLocator', null)
   }
 }
 
@@ -92,6 +120,7 @@ const handleWatchedFolderSelect = (path: string) => {
 const useGlobalTargetFolder = () => {
   if (props.globalConfig?.organize_dir) {
     emit('update:targetFolder', props.globalConfig.organize_dir)
+    emit('update:targetLocator', null)
   }
 }
 </script>
@@ -112,7 +141,7 @@ const useGlobalTargetFolder = () => {
           <NInput
             :value="scanPath"
             placeholder="输入或选择要刮削的文件夹路径"
-            @update:value="emit('update:scanPath', $event)"
+            @update:value="handleScanPathInput"
           />
           <NButton @click="openBrowser('scan')" aria-label="选择刮削路径">
             <template #icon>
@@ -139,7 +168,7 @@ const useGlobalTargetFolder = () => {
           <NInput
             :value="targetFolder"
             placeholder="输入或选择整理后的目标文件夹"
-            @update:value="emit('update:targetFolder', $event)"
+            @update:value="handleTargetFolderInput"
           />
           <NButton @click="openBrowser('target')" aria-label="选择整理目录">
             <template #icon>
@@ -172,7 +201,7 @@ const useGlobalTargetFolder = () => {
         <NInput
           :value="metadataDir"
           placeholder="可选，留空则与视频同目录"
-          @update:value="emit('update:metadataDir', $event)"
+          @update:value="handleMetadataDirInput"
         />
         <NButton @click="openBrowser('metadata')" aria-label="选择元数据目录">
           <template #icon>

@@ -4,7 +4,7 @@
 TMDBConnectionError、TMDBNotFoundError）由全局异常处理器统一处理。
 """
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Path, Query
 
 from server.api.deps import require_auth
 from server.api.deps import get_tmdb_service
@@ -61,7 +61,7 @@ async def search_tv(
     },
 )
 async def get_series(
-    tmdb_id: int,
+    tmdb_id: int = Path(..., ge=1, description="TMDB series ID"),
     language: str = Query("zh-CN", description="Language for metadata"),
     include_episodes: bool = Query(True, description="Include episode details for each season"),
     tmdb_service: TMDBService = Depends(get_tmdb_service),
@@ -99,8 +99,8 @@ async def get_series(
     },
 )
 async def get_season(
-    tmdb_id: int,
-    season_number: int,
+    tmdb_id: int = Path(..., ge=1, description="TMDB series ID"),
+    season_number: int = Path(..., ge=0, description="Season number"),
     language: str = Query("zh-CN", description="Language for metadata"),
     tmdb_service: TMDBService = Depends(get_tmdb_service),
 ) -> TMDBSeason:

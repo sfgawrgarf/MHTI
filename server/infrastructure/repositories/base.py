@@ -12,7 +12,9 @@ from typing import AsyncGenerator
 
 import aiosqlite
 
-from server.infrastructure.db import configure_connection, db_context
+from server.infrastructure.db import connection as db_conn
+from server.infrastructure.db import db_context
+from server.infrastructure.db.connection import db_connection
 
 
 class BaseRepository:
@@ -32,11 +34,13 @@ class BaseRepository:
                 yield db
             return
 
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(self._db_path) as db:
-            await configure_connection(db)
+        db_path = Path(self._db_path)
+        is_custom_db = db_path.resolve() != db_conn.DATABASE_PATH.resolve()
+        if is_custom_db:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with db_connection(db_path) as db:
             db.row_factory = aiosqlite.Row
-            if not self._schema_ready:
+            if is_custom_db and not self._schema_ready:
                 await self._ensure_custom_schema(db)
                 await db.commit()
                 self._schema_ready = True

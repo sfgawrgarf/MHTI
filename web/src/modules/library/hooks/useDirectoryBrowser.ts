@@ -1,4 +1,4 @@
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage, type DataTableRowKey } from 'naive-ui'
 import { fsApi } from '@/shared/api/fs'
@@ -252,8 +252,13 @@ export function useDirectoryBrowser() {
   }
 
   // 构造当前路径的 StorageLocator（115 场景）
-  const buildLocatorFor = (path: string, fileId: string | null | undefined): StorageLocator => {
-    if (currentProvider.value === '115') {
+  const buildLocatorFor = (
+    path: string,
+    fileId: string | null | undefined,
+    provider?: StorageProvider,
+  ): StorageLocator => {
+    const effectiveProvider = provider ?? currentProvider.value
+    if (effectiveProvider === '115') {
       return { provider: '115', path, file_id: fileId ?? currentFileId.value, is_dir: true }
     }
     return { provider: 'local', path, is_dir: true }
@@ -271,6 +276,13 @@ export function useDirectoryBrowser() {
     },
     { immediate: false }
   )
+
+  onUnmounted(() => {
+    if (prefetchTimer) {
+      clearTimeout(prefetchTimer)
+      prefetchTimer = null
+    }
+  })
 
   // 初始加载（默认本地）—— 原 setup 顶层副作用，位置保持一致
   loadDirectory(initPath.value, initPage.value, 'local', null)
