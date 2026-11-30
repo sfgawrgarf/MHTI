@@ -22,7 +22,8 @@ from pathlib import Path
 
 DOCKERHUB_API_BASE = "https://hub.docker.com/v2"
 DOCKERHUB_MAX_BYTES = 25_000
-SHORT_DESCRIPTION = "MHTI - 媒体文件刮削与整理工具，支持 TMDB 元数据、115 网盘、Emby 与多架构部署"
+DOCKERHUB_SHORT_MAX_BYTES = 100
+SHORT_DESCRIPTION = "MHTI - 媒体刮削与整理工具，支持 TMDB、115 网盘、Emby 与多架构部署"
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$")
 _REPO_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
 
@@ -229,6 +230,8 @@ def push_overview(
         raise ValueError(f"Docker 仓库名无效: {docker_repo}")
     if len(full_description.encode("utf-8")) > DOCKERHUB_MAX_BYTES:
         raise ValueError("Docker Hub full_description 超过 25,000 字节上限")
+    if len(short_description.encode("utf-8")) > DOCKERHUB_SHORT_MAX_BYTES:
+        raise ValueError("Docker Hub description 超过 100 字节上限")
 
     login_data = _json_request(
         f"{DOCKERHUB_API_BASE}/users/login/",
