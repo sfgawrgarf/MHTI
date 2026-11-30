@@ -15,7 +15,7 @@
 
 services:
   mhti:
-    image: asdfvf2/mhti:${MHTI_VERSION:-2.1.14}
+    image: asdfvf2/mhti:${MHTI_VERSION:-2.2.0}
     container_name: mhti
     restart: unless-stopped
 
