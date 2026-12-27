@@ -48,6 +48,7 @@ class DatabaseLogHandler(logging.Handler):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._flush_task: asyncio.Task | None = None
         self._started = False
+        self._closed = False
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         """确保获取事件循环。"""
@@ -58,7 +59,7 @@ class DatabaseLogHandler(logging.Handler):
 
     def start(self) -> None:
         """启动定时刷新任务。"""
-        if self._started:
+        if self._started or self._closed:
             return
 
         try:
@@ -71,6 +72,7 @@ class DatabaseLogHandler(logging.Handler):
 
     def stop(self) -> None:
         """停止处理器并刷新剩余日志。"""
+        self._closed = True
         self._started = False
         if self._flush_task:
             self._flush_task.cancel()
@@ -88,6 +90,7 @@ class DatabaseLogHandler(logging.Handler):
 
     async def drain(self) -> None:
         """Finish the last write before the application closes its database."""
+        self._closed = True
         self._started = False
         if self._flush_task:
             self._flush_task.cancel()
@@ -111,7 +114,7 @@ class DatabaseLogHandler(logging.Handler):
 
     def _schedule_flush(self) -> None:
         """Create flush tasks on the handler's owning event loop."""
-        if self._loop and self._loop.is_running():
+        if not self._closed and self._loop and self._loop.is_running():
             self._loop.create_task(self._flush())
 
     async def _flush(self) -> None:
@@ -155,7 +158,7 @@ class DatabaseLogHandler(logging.Handler):
         Args:
             record: 日志记录对象
         """
-        if getattr(record, 'skip_database_handler', False):
+        if self._closed or getattr(record, 'skip_database_handler', False):
             return
         try:
             # 提取日志信息
@@ -171,6 +174,8 @@ class DatabaseLogHandler(logging.Handler):
 
             self.acquire()
             try:
+                if self._closed:
+                    return
                 if len(self._batch) >= self._capacity:
                     self.dropped_count += 1
                     return
@@ -185,89 +190,8 @@ class DatabaseLogHandler(logging.Handler):
                     self._loop.call_soon_threadsafe(self._schedule_flush)
 
             # 如果还没启动，尝试启动
-            if not self._started:
+            if not self._started and not self._closed:
                 self.start()
 
         except Exception:
             self.handleError(record)
-
-
-class WebSocketLogHandler(logging.Handler):
-    """
-    将日志推送到 WebSocket 客户端的处理器。
-
-    用于实时日志流功能。
-    """
-
-    def __init__(self, min_level: int = logging.INFO) -> None:
-        """
-        初始化 WebSocket 日志处理器。
-
-        Args:
-            min_level: 最低推送级别
-        """
-        super().__init__()
-        self._min_level = min_level
-        self._subscribers: set[str] = set()  # 订阅的客户端 ID
-        self._ws_manager = None
-
-    def set_ws_manager(self, manager: Any) -> None:
-        """设置 WebSocket 连接管理器。"""
-        self._ws_manager = manager
-
-    def subscribe(self, client_id: str) -> None:
-        """添加日志订阅者。"""
-        self._subscribers.add(client_id)
-
-    def unsubscribe(self, client_id: str) -> None:
-        """移除日志订阅者。"""
-        self._subscribers.discard(client_id)
-
-    def emit(self, record: logging.LogRecord) -> None:
-        """
-        处理日志记录并推送到订阅者。
-
-        Args:
-            record: 日志记录对象
-        """
-        if record.levelno < self._min_level:
-            return
-
-        if not self._subscribers or not self._ws_manager:
-            return
-
-        try:
-            message = {
-                "type": "log",
-                "data": {
-                    "timestamp": datetime.fromtimestamp(record.created).isoformat(),
-                    "level": record.levelname,
-                    "logger": record.name,
-                    "message": self.format(record),
-                },
-            }
-
-            # 异步发送到所有订阅者
-            try:
-                loop = asyncio.get_running_loop()
-                for client_id in self._subscribers.copy():
-                    loop.create_task(
-                        self._ws_manager.send_to_client(client_id, message)
-                    )
-            except RuntimeError:
-                pass
-
-        except Exception:
-            self.handleError(record)
-
-
-# 全局 WebSocket 日志处理器实例
-_ws_log_handler: WebSocketLogHandler | None = None
-
-
-def get_ws_log_handler() -> WebSocketLogHandler:
-    """获取全局 WebSocket 日志处理器。"""
-    global _ws_log_handler
-    if _ws_log_handler is None:
-        _ws_log_handler = WebSocketLogHandler()
-    return _ws_log_handler

@@ -62,7 +62,14 @@ jobs:
           ruff check server --select E9,F63,F7,F82,F401,F541,F601,F841,W605
 
       - name: 依赖安全审计
-        run: pip-audit -r requirements.lock --no-deps
+        # orjson (p115client/p115oss 间接依赖) 的 PYSEC-2026-4403..4406 目前上游尚无修复版本（3.13.0 仍受影响），
+        # 待上游发布修复版后移除对应 --ignore-vuln 并升级锁文件。
+        run: |
+          pip-audit -r requirements.lock --no-deps \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
       - name: 运行测试
         run: |

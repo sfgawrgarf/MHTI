@@ -10,6 +10,7 @@ from server.infrastructure import file_journal
 from pathlib import Path
 from typing import Any
 
+from server.application.file_io import run_file_io
 from server.models.storage import StorageLocator
 from server.domain.system.config_service import ConfigService
 
@@ -22,24 +23,35 @@ class P115StorageProvider:
 
     def __init__(self, config_service: ConfigService) -> None:
         self._config_service = config_service
+        self._cached_client: Any = None
+        self._cached_client_key: tuple[Any, str, str] | None = None
 
     async def _get_client(self) -> tuple[Any, str]:
         from server.domain.integration import p115_service as p115_service_module
 
         config = await self._config_service.get_115_config()
         if not config.is_logged_in or not config.cookies.strip():
+            self._cached_client = None
+            self._cached_client_key = None
             raise ValueError("请先登录 115 网盘")
 
         p115_module, _ = await p115_service_module.load_p115client()
+        effective_app = config.app or p115_service_module.DEFAULT_APP
+        cache_key = (p115_module.P115Client, config.cookies, effective_app)
+        if self._cached_client is not None and self._cached_client_key == cache_key:
+            return self._cached_client, effective_app
+
         # 参数必须与 P115Service._load_p115_client_with_config 一致：pinned 版本
         # （requirements.txt 的 0.0.9.6.5.1）不接受 check_for_relogin /
         # ensure_cookies，两个调用点任一漏改都会在登录后 500。
         client = p115_module.P115Client(
             config.cookies,
-            app=config.app or p115_service_module.DEFAULT_APP,
+            app=effective_app,
             console_qrcode=False,
         )
-        return client, config.app or p115_service_module.DEFAULT_APP
+        self._cached_client = client
+        self._cached_client_key = cache_key
+        return client, effective_app
 
     def _extract_response_id(
         self,
@@ -153,19 +165,25 @@ class P115StorageProvider:
             from server.domain.integration.p115_service import P115Service
             original_parent_id = await P115Service(self._config_service).resolve_directory_id_by_path(
                 str(Path(locator.path).parent))
-        intent = file_journal.new_record("cloud_move", account=str(getattr(client, "user_id", "")),
-                                         file_id=file_id, original_parent=str(original_parent_id),
-                                         original_name=original_name, target_parent=str(target_parent_id),
-                                         target_name=target_name)
+        intent = await run_file_io(
+            file_journal.new_record,
+            "cloud_move",
+            account=str(getattr(client, "user_id", "")),
+            file_id=file_id,
+            original_parent=str(original_parent_id),
+            original_name=original_name,
+            target_parent=str(target_parent_id),
+            target_name=target_name,
+        )
         try:
             move_response = await client.fs_move(file_id, pid=target_parent_id, async_=True)
             try:
                 self._ensure_operation_succeeded(move_response, "文件移动")
             except ValueError:
-                file_journal.forget(intent)
+                await run_file_io(file_journal.forget, intent)
                 raise
             intent["phase"] = "moved"
-            file_journal.save(intent)
+            await run_file_io(file_journal.save, intent)
             rename_response = await client.fs_rename((file_id, target_name), async_=True)
             try:
                 self._ensure_operation_succeeded(rename_response, "文件改名")
@@ -173,7 +191,7 @@ class P115StorageProvider:
                 # A definite rejection did not change the name.
                 rollback = await client.fs_move(file_id, pid=original_parent_id, async_=True)
                 self._ensure_operation_succeeded(rollback, "文件回滚")
-                file_journal.forget(intent)
+                await run_file_io(file_journal.forget, intent)
                 raise ValueError(f"115 文件改名失败，已移回原目录: {target_name}") from exc
         except asyncio.CancelledError:
             try:
@@ -182,7 +200,7 @@ class P115StorageProvider:
                 # Keep the receipt when the provider cannot confirm the outcome.
                 pass
             raise
-        file_journal.forget(intent)
+        await run_file_io(file_journal.forget, intent)
         return move_response
 
     async def restore_interrupted_move(self, intent, client=None):
@@ -209,7 +227,7 @@ class P115StorageProvider:
             if intent["target_parent"] != intent["original_parent"]:
                 response = await client.fs_move(fid, pid=intent["original_parent"], async_=True)
                 self._ensure_operation_succeeded(response, "恢复原目录")
-        file_journal.forget(intent)
+        await run_file_io(file_journal.forget, intent)
 
     async def copy(
         self,
@@ -242,12 +260,18 @@ class P115StorageProvider:
         source_name = Path(locator.path).name
 
         # 1. 记录目标目录已有文件，复制到目标目录（保持原名）
-        pending = next((row for row in file_journal.read_records()
+        records = await run_file_io(file_journal.read_records)
+        pending = next((row for row in records
                         if row["kind"] == "cloud_copy_pending" and row.get("key") == list(key)), None)
         resp = {}
         if pending is None:
             before_ids = await self._find_file_ids_in_dir(client, target_parent_id, source_name)
-            pending = file_journal.new_record('cloud_copy_pending', key=key, before_ids=sorted(before_ids))
+            pending = await run_file_io(
+                file_journal.new_record,
+                'cloud_copy_pending',
+                key=key,
+                before_ids=sorted(before_ids),
+            )
             try:
                 resp = await client.fs_copy(file_id, pid=target_parent_id, async_=True)
             except Exception as exc:
@@ -255,7 +279,7 @@ class P115StorageProvider:
             try:
                 self._ensure_operation_succeeded(resp, "文件复制")
             except ValueError:
-                file_journal.forget(pending)
+                await run_file_io(file_journal.forget, pending)
                 raise
             new_id = self._extract_response_id(resp).get("id")
         else:
@@ -266,7 +290,7 @@ class P115StorageProvider:
                 name = next((row.get("n") or row.get("name") for row in rows
                              if str(row.get("fid")) == new_id), None)
                 if name == target_name:
-                    file_journal.forget(pending)
+                    await run_file_io(file_journal.forget, pending)
                     return {"file_id": new_id}
                 if name != source_name:
                     raise ValueError("115 待改名副本位置或名称已变化，保留文件")
@@ -296,7 +320,7 @@ class P115StorageProvider:
             raise ValueError("115 复制成功但无法定位新文件")
 
         pending["copy_id"] = str(new_id)
-        file_journal.save(pending)
+        await run_file_io(file_journal.save, pending)
         # 3. 改名为目标名
         if target_name and target_name != source_name:
             try:
@@ -305,7 +329,7 @@ class P115StorageProvider:
             except Exception as exc:
                 raise ValueError(f"115 复制后改名失败: {target_name}") from exc
 
-        file_journal.forget(pending)
+        await run_file_io(file_journal.forget, pending)
         if isinstance(resp, dict):
             return {**resp, "file_id": str(new_id)}
         return {"response": resp, "file_id": str(new_id)}

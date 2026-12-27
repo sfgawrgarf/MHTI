@@ -210,11 +210,8 @@ async def test_scrape_by_id_verify_fails_need_season_episode(temp_db: Path, tmp_
 
 
 @pytest.mark.asyncio
-async def test_scrape_by_id_has_no_emby_check(temp_db: Path, tmp_path: Path, monkeypatch) -> None:
-    """钉住现状：scrape_by_id 路径不执行 Emby 冲突检查。
-
-    与 scrape_file 的差异（后者有 Emby 检查步骤）；拆共享尾部时必须保留此差异。
-    """
+async def test_scrape_by_id_checks_emby_and_honors_skip_flag(temp_db: Path, tmp_path: Path, monkeypatch) -> None:
+    """scrape_by_id 默认执行 Emby 冲突检查；仅当 skip_emby_check=True 时跳过。"""
     src = tmp_path / "input.mp4"
     src.write_bytes(b"video")
     out_dir = tmp_path / "library"
@@ -222,7 +219,7 @@ async def test_scrape_by_id_has_no_emby_check(temp_db: Path, tmp_path: Path, mon
     service = _build_service(temp_db, FakeTMDB())
     _patch_tail(monkeypatch, service, emby_conflict=ConflictType.EPISODE_EXISTS)
 
-    result = await service.scrape_by_id(
+    conflict = await service.scrape_by_id(
         ScrapeByIdRequest(
             file_path=str(src),
             tmdb_id=123,
@@ -232,10 +229,22 @@ async def test_scrape_by_id_has_no_emby_check(temp_db: Path, tmp_path: Path, mon
             link_mode=OrganizeMode.COPY,
         )
     )
+    assert service._check_emby_conflict.await_count == 1  # type: ignore[attr-defined]
+    assert conflict.status == ScrapeStatus.EMBY_CONFLICT
 
-    # 即使冲突检查返回"已存在"，本路径也不调用它、不因之暂停
-    assert service._check_emby_conflict.await_count == 0  # type: ignore[attr-defined]
-    assert result.status == ScrapeStatus.SUCCESS
+    forced = await service.scrape_by_id(
+        ScrapeByIdRequest(
+            file_path=str(src),
+            tmdb_id=123,
+            season=1,
+            episode=1,
+            output_dir=str(out_dir),
+            link_mode=OrganizeMode.COPY,
+            skip_emby_check=True,
+        )
+    )
+    assert service._check_emby_conflict.await_count == 1  # type: ignore[attr-defined]
+    assert forced.status == ScrapeStatus.SUCCESS
 
 
 @pytest.mark.asyncio

@@ -39,23 +39,18 @@
         reverse_proxy localhost:8001
     }
 
-    # Static files (frontend)
-    handle {
+    # Hashed Vite build assets: serve directly (404 on missing chunks, never fall back to HTML)
+    handle /assets/* {
         root * /app/static
-        try_files {path} /index.html
+        header Cache-Control "public, max-age=31536000, immutable"
         file_server
     }
 
-    # Cache control for static assets
-    @static {
-        path *.js *.css *.woff *.woff2 *.ttf *.eot *.otf
-        path *.png *.jpg *.jpeg *.gif *.ico *.svg *.webp
+    # SPA entry, unhashed public files, and client-side routes
+    handle {
+        root * /app/static
+        header Cache-Control "no-cache"
+        try_files {path} /index.html
+        file_server
     }
-    header @static Cache-Control "public, max-age=31536000, immutable"
-
-    # No cache for HTML
-    @html {
-        path *.html
-    }
-    header @html Cache-Control "no-cache"
 }

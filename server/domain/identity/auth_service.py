@@ -320,7 +320,9 @@ class AuthService:
                     (username,),
                 )
                 row = await cursor.fetchone()
-                if row is None or not self._verify_password(old_password, row[1]):
+                if row is None or not await asyncio.to_thread(
+                    self._verify_password, old_password, row[1]
+                ):
                     await db.rollback()
                     return False, []
 
@@ -362,7 +364,9 @@ class AuthService:
                     (current_username,),
                 )
                 row = await cursor.fetchone()
-                if row is None or not self._verify_password(password, row[1]):
+                if row is None or not await asyncio.to_thread(
+                    self._verify_password, password, row[1]
+                ):
                     await db.rollback()
                     return False, "密码验证失败"
 

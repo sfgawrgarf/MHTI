@@ -360,16 +360,13 @@ async def health_check() -> dict:
         health_status["checks"]["database"] = "unhealthy"
         health_status["status"] = "degraded"
 
-    # Check TMDB configuration (non-blocking)
+    # Check TMDB configuration (non-blocking; v2.x uses API Token authentication only)
     try:
         from server.bootstrap import get_config_service
         config_service = get_config_service()
-        tmdb_cookie = await config_service.get_cookie()
         tmdb_token = await config_service.get_api_token()
-        if tmdb_cookie and tmdb_token:
+        if tmdb_token:
             health_status["checks"]["tmdb_configured"] = "configured"
-        elif tmdb_cookie or tmdb_token:
-            health_status["checks"]["tmdb_configured"] = "partial"
         else:
             health_status["checks"]["tmdb_configured"] = "not_configured"
     except Exception:

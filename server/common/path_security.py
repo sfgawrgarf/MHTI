@@ -138,10 +138,15 @@ def validate_media_file_entry(raw_path: str) -> Path:
     A delete must remove a selected symlink, not the file it points at. Resolve
     the parent to enforce the directory boundary, but retain the final name.
     """
-    validate_media_path(raw_path, must_exist=True, require_file=True)
-    original = Path(raw_path)
+    if not raw_path or "\x00" in raw_path or not os.path.isabs(raw_path):
+        validate_media_path(raw_path, must_exist=True, require_file=True)
+    original = Path(os.path.abspath(os.path.normpath(raw_path)))
     parent = validate_media_directory(str(original.parent))
-    return _join_validated_entry(parent, original.name)
+    entry = _join_validated_entry(parent, original.name)
+    if entry.is_symlink() and not entry.is_dir():
+        return entry
+    validate_media_path(raw_path, must_exist=True, require_file=True)
+    return entry
 
 
 def validate_internal_staging_path(raw_path: str) -> Path:

@@ -23,12 +23,20 @@ class SchedulerRepository(BaseRepository):
         )
 
     async def claim_due(self, now: datetime) -> dict | None:
+        now_iso = now.isoformat()
+        due_probe = await self._fetch_one(
+            "SELECT 1 FROM scheduled_tasks WHERE enabled = 1 AND next_run <= ? "
+            "AND COALESCE(last_status, '') != 'running' LIMIT 1",
+            (now_iso,),
+        )
+        if due_probe is None:
+            return None
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
                 "SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run <= ? "
                 "AND COALESCE(last_status, '') != 'running' ORDER BY next_run LIMIT 1",
-                (now.isoformat(),),
+                (now_iso,),
             )
             row = await cursor.fetchone()
             if row is None:

@@ -22,6 +22,13 @@ import { LOG_LEVEL_OPTIONS } from '@/modules/settings/constants'
 import LogConfigModal from '@/modules/settings/components/LogConfigModal.vue'
 import LogRecordsCard from '@/modules/settings/components/LogRecordsCard.vue'
 
+const props = withDefaults(defineProps<{
+  /** 当前日志设置标签页是否处于可见状态 */
+  active?: boolean
+}>(), {
+  active: true,
+})
+
 // ② 日志配置
 const {
   configLoading,
@@ -66,12 +73,26 @@ const {
     end_time: filterDateRange.value ? new Date(filterDateRange.value[1]).toISOString() : undefined,
   }),
   autoRefreshInterval: 10000,
+  autoStart: false,
 })
 
-/** 自动刷新开关（useLogFeed 已按 autoRefreshInterval 在挂载时启动定时拉取） */
+/** 自动刷新开关（受当前标签页可见性与配置项双重控制） */
 const autoRefresh = ref(true)
-watch(autoRefresh, (enabled) => (enabled && config.value.realtime_enabled ? startAutoRefresh() : stopAutoRefresh()))
 watch(() => config.value.realtime_enabled, enabled => { autoRefresh.value = enabled }, { immediate: true })
+watch(
+  [() => props.active, autoRefresh, () => config.value.realtime_enabled],
+  ([isActive, enabled, realtimeEnabled], [wasActive]) => {
+    if (isActive && enabled && realtimeEnabled) {
+      startAutoRefresh()
+    } else {
+      stopAutoRefresh()
+    }
+    if (isActive && wasActive === false) {
+      loadLogs()
+    }
+  },
+  { immediate: true },
+)
 
 /** 清理 / 导出等操作的失败原因：显示在记录卡的操作错误条里 */
 const actionError = ref('')

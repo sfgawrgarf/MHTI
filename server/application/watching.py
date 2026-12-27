@@ -105,7 +105,7 @@ class WatcherConfigUseCase:
 
             desired.append(
                 WatchedFolder(
-                    id=existing.id if existing else str(uuid.uuid4())[:8],
+                    id=existing.id if existing else uuid.uuid4().hex,
                     path=path,
                     enabled=config.enabled,
                     mode=effective_watcher_mode(path, config.mode),

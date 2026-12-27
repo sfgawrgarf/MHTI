@@ -45,31 +45,46 @@ declare global {
   }
 }
 
-// 初始化或获取全局状态
+function createInitialState(): WebSocketGlobalState {
+  return {
+    ws: null,
+    clientId: null,
+    reconnectTimer: null,
+    heartbeatTimer: null,
+    isConnected: ref(false),
+    jobProgress: reactive(new Map()),
+    pendingActions: reactive(new Map()),
+    handlers: new Set(),
+    intentionalClose: false,
+    authRefreshRetried: false,
+    authRefreshInProgress: false,
+    disconnectedDueToAuth: false,
+  }
+}
+
+let fallbackState: WebSocketGlobalState | null = null
+
+// 初始化或获取全局状态（兼容无 window 的测试/SSR 环境）
 function getGlobalState(): WebSocketGlobalState {
-  if (!window.__WS_STATE__) {
-    window.__WS_STATE__ = {
-      ws: null,
-      clientId: null,
-      reconnectTimer: null,
-      heartbeatTimer: null,
-      isConnected: ref(false),
-      jobProgress: reactive(new Map()),
-      pendingActions: reactive(new Map()),
-      handlers: new Set(),
-      intentionalClose: false,
-      authRefreshRetried: false,
-      authRefreshInProgress: false,
-      disconnectedDueToAuth: false,
+  if (typeof window === 'undefined') {
+    if (!fallbackState) {
+      fallbackState = createInitialState()
     }
+    return fallbackState
+  }
+  if (!window.__WS_STATE__) {
+    window.__WS_STATE__ = createInitialState()
   }
   return window.__WS_STATE__
 }
 
-const state = getGlobalState()
-
-// WebSocket 服务器地址 - 通过 Nginx 代理连接，自动适配协议和端口
-const WS_URL = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+// WebSocket 服务器地址 - 通过反向代理连接，自动适配协议和端口
+function getWsUrl(): string {
+  if (typeof window === 'undefined' || !window.location) {
+    return 'ws://localhost/ws'
+  }
+  return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+}
 
 // 重连配置
 const RECONNECT_DELAY = 3000
@@ -79,7 +94,7 @@ const HEARTBEAT_INTERVAL = 30000
  * 通知所有处理器
  */
 function notifyHandlers(msg: WSMessage): void {
-  state.handlers.forEach((handler) => {
+  getGlobalState().handlers.forEach((handler) => {
     try {
       handler(msg)
     } catch (e) {
@@ -90,7 +105,7 @@ function notifyHandlers(msg: WSMessage): void {
 
 // 进度节流（写入 state.jobProgress）与 handler 通知节流（实现见 wsThrottle）
 const { throttledProgressUpdate, discardProgress } = createProgressThrottle((jobId, progress) => {
-  state.jobProgress.set(jobId, progress)
+  getGlobalState().jobProgress.set(jobId, progress)
 })
 const { scheduleHandlerNotification, discardHandlerNotifications } = createHandlerThrottle(notifyHandlers)
 
@@ -98,6 +113,7 @@ const { scheduleHandlerNotification, discardHandlerNotifications } = createHandl
  * 建立 WebSocket 连接（内部实现，可保留 4401 单次刷新重试状态）
  */
 function connectInternal(isAuthRetry = false): void {
+  const state = getGlobalState()
   // 防止重复连接：检查 OPEN 和 CONNECTING 状态
   if (state.ws?.readyState === WebSocket.OPEN || state.ws?.readyState === WebSocket.CONNECTING) {
     return
@@ -122,7 +138,7 @@ function connectInternal(isAuthRetry = false): void {
 
   try {
     // 浏览器 WebSocket 无法携带 Authorization 头，token 经查询参数传递
-    const url = `${WS_URL}?token=${encodeURIComponent(token)}`
+    const url = `${getWsUrl()}?token=${encodeURIComponent(token)}`
     const ws = new WebSocket(url)
     state.ws = ws
 
@@ -206,6 +222,7 @@ function connect(): void {
  * 外部 Token 刷新成功后触发：若此前因鉴权断开，则立即恢复实时通道
  */
 export function reconnectOnTokenRefresh(): void {
+  const state = getGlobalState()
   if (state.intentionalClose || state.authRefreshInProgress || !state.disconnectedDueToAuth) {
     return
   }
@@ -213,6 +230,7 @@ export function reconnectOnTokenRefresh(): void {
 }
 
 if (typeof onAccessTokenRefreshed === 'function') {
+  const state = getGlobalState()
   state.unsubscribeTokenRefresh?.()
   state.unsubscribeTokenRefresh = onAccessTokenRefreshed(reconnectOnTokenRefresh)
 }
@@ -221,12 +239,18 @@ if (typeof onAccessTokenRefreshed === 'function') {
  * 处理收到的消息
  */
 function handleMessage(msg: WSMessage): void {
+  const state = getGlobalState()
   const { type, job_id, payload } = msg
 
   switch (type) {
     case 'connected':
       state.clientId = payload?.client_id || msg.client_id
       console.log('[WS] 客户端已连接')
+      break
+
+    case 'ping':
+      // 响应服务端心跳探测，维持连接活跃（服务端对 pong 不再回发）
+      send({ type: 'pong' })
       break
 
     case 'pong':
@@ -314,6 +338,7 @@ function handleMessage(msg: WSMessage): void {
  * 发送消息
  */
 function send(data: object): boolean {
+  const state = getGlobalState()
   if (state.ws?.readyState !== WebSocket.OPEN) {
     console.warn('[WS] 连接未就绪，无法发送消息')
     return false
@@ -347,7 +372,7 @@ function sendUserAction(jobId: string, actionType: string, selection: any): void
     selection,
   })
   // 清除待处理操作
-  state.pendingActions.delete(jobId)
+  getGlobalState().pendingActions.delete(jobId)
 }
 
 /**
@@ -355,6 +380,7 @@ function sendUserAction(jobId: string, actionType: string, selection: any): void
  */
 function startHeartbeat(): void {
   stopHeartbeat()
+  const state = getGlobalState()
   state.heartbeatTimer = setInterval(() => {
     send({ type: 'ping' })
   }, HEARTBEAT_INTERVAL)
@@ -364,6 +390,7 @@ function startHeartbeat(): void {
  * 停止心跳
  */
 function stopHeartbeat(): void {
+  const state = getGlobalState()
   if (state.heartbeatTimer) {
     clearInterval(state.heartbeatTimer)
     state.heartbeatTimer = null
@@ -374,6 +401,7 @@ function stopHeartbeat(): void {
  * 安排重连
  */
 function scheduleReconnect(): void {
+  const state = getGlobalState()
   if (state.intentionalClose || state.reconnectTimer) return
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = null
@@ -387,6 +415,7 @@ function scheduleReconnect(): void {
  * 断开连接
  */
 function disconnect(): void {
+  const state = getGlobalState()
   state.intentionalClose = true
   state.authRefreshRetried = false
   state.authRefreshInProgress = false
@@ -412,14 +441,16 @@ function disconnect(): void {
  * WebSocket Composable
  */
 export function useWebSocket() {
+  const state = getGlobalState()
+
   // 注册消息处理器
   const registerHandler = (handler: MessageHandler) => {
-    state.handlers.add(handler)
+    getGlobalState().handlers.add(handler)
   }
 
   // 注销消息处理器
   const unregisterHandler = (handler: MessageHandler) => {
-    state.handlers.delete(handler)
+    getGlobalState().handlers.delete(handler)
   }
 
   // 组件卸载时自动清理
@@ -429,18 +460,18 @@ export function useWebSocket() {
 
   // 获取任务进度
   const getJobProgress = (jobId: string): JobProgress | undefined => {
-    return state.jobProgress.get(jobId)
+    return getGlobalState().jobProgress.get(jobId)
   }
 
   // 获取待处理操作
   const getPendingAction = (jobId: string): NeedActionInfo | undefined => {
-    return state.pendingActions.get(jobId)
+    return getGlobalState().pendingActions.get(jobId)
   }
 
   return {
     // 状态
     isConnected: state.isConnected,
-    clientId: computed(() => state.clientId),
+    clientId: computed(() => getGlobalState().clientId),
     jobProgress: state.jobProgress,
     pendingActions: state.pendingActions,
 

@@ -18,7 +18,7 @@ from server.domain.parsing.parsers.base import ParseContext, ParserPlugin
 # ============================================================================
 # 视频文件扩展名
 # ============================================================================
-VIDEO_EXTENSIONS = r"\.(mp4|mkv|avi|wmv|mov|flv|rmvb|ts|m2ts|webm|iso|m4v|strm)$"
+VIDEO_EXTENSIONS = r"\.(mp4|mkv|avi|wmv|mov|flv|rmvb|ts|m2ts|bdmv|webm|3gp|mpg|mpeg|vob|iso|m4v|strm)$"
 
 # ============================================================================
 # 语言标识（扩展名前）

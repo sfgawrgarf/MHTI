@@ -7,7 +7,7 @@ from typing import Any
 
 import aiosqlite
 
-from server.infrastructure.repositories.base import BaseRepository
+from server.infrastructure.repositories.base import BaseRepository, escape_like
 from server.models.log import LogConfig, LogLevel, LogQuery
 
 
@@ -34,8 +34,8 @@ class LogRepository(BaseRepository):
             params.append(query.level.value)
 
         if query.logger:
-            conditions.append("logger LIKE ?")
-            params.append(f"%{query.logger}%")
+            conditions.append("logger LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(query.logger)}%")
 
         if query.start_time:
             conditions.append("timestamp >= ?")
@@ -46,8 +46,8 @@ class LogRepository(BaseRepository):
             params.append(query.end_time.isoformat())
 
         if query.search:
-            conditions.append("message LIKE ?")
-            params.append(f"%{query.search}%")
+            conditions.append("message LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(query.search)}%")
 
         where_clause = " AND ".join(conditions) if conditions else "1=1"
 

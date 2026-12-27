@@ -259,12 +259,31 @@ class ManualJobService:
         rows, total = await self._repo.list_jobs(
             limit=limit, offset=offset, search=search, status=status
         )
+        job_ids = [int(row["id"]) for row in rows]
+        child_counts = await self._repo.get_child_counts(job_ids)
+        refreshed = False
         for row in rows:
-            await self._repo.refresh_progress(int(row['id']))
-        rows, total = await self._repo.list_jobs(
-            limit=limit, offset=offset, search=search, status=status
-        )
-        child_counts = await self._repo.get_child_counts([int(row["id"]) for row in rows])
+            jid = int(row["id"])
+            counts = child_counts.get(jid) or {}
+            has_active_children = any(
+                counts.get(key, 0) > 0 for key in ("pending", "running", "pending_action")
+            )
+            needs_refresh = (
+                row["status"] == ManualJobStatus.RUNNING.value
+                or (
+                    row["dispatched_count"] is None
+                    and row["status"] != ManualJobStatus.PENDING.value
+                )
+                or has_active_children
+            )
+            if needs_refresh:
+                await self._repo.refresh_progress(jid)
+                refreshed = True
+        if refreshed:
+            rows, total = await self._repo.list_jobs(
+                limit=limit, offset=offset, search=search, status=status
+            )
+            child_counts = await self._repo.get_child_counts([int(row["id"]) for row in rows])
         jobs = [
             self._row_to_job(row, child_counts.get(int(row["id"])))
             for row in rows
@@ -527,14 +546,18 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
         if job.selected_files is not None:
             scan_result = list(job.selected_files)
             if not is_p115_source:
-                available = []
-                for item in scan_result:
-                    try:
-                        path = validate_media_path(item.path, must_exist=True, require_file=True)
-                        available.append(item.model_copy(update={"size": path.stat().st_size}))
-                    except (PathSecurityError, OSError) as exc:
-                        missing[item.path] = str(exc)
-                scan_result = available
+                def _validate_selected(items: list[ScannedFile]) -> tuple[list[ScannedFile], dict[str, str]]:
+                    available: list[ScannedFile] = []
+                    missing_items: dict[str, str] = {}
+                    for item in items:
+                        try:
+                            path = validate_media_path(item.path, must_exist=True, require_file=True)
+                            available.append(item.model_copy(update={"size": path.stat().st_size}))
+                        except (PathSecurityError, OSError) as exc:
+                            missing_items[item.path] = str(exc)
+                    return available, missing_items
+
+                scan_result, missing = await run_file_io(_validate_selected, scan_result)
         elif is_p115_source and not job.scan_locator.is_dir:
             scan_result = [await file_service.get_115_file(job.scan_locator)]
         elif is_p115_source:
@@ -542,18 +565,25 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
                 job.scan_locator.path or job.scan_path,
                 locator=job.scan_locator,
             )
-        elif scan_path.is_file():
-            stat = scan_path.stat()
-            scan_result = [
-                ScannedFile(
-                    filename=scan_path.name,
-                    path=str(scan_path),
-                    size=stat.st_size,
-                    extension=scan_path.suffix.lower(),
-                )
-            ]
         else:
-            scan_result = await run_file_io(file_service.scan_folder, job.scan_path)
+            def _inspect_local_scan_target(target_path: Path) -> list[ScannedFile] | None:
+                if target_path.is_file():
+                    stat = target_path.stat()
+                    return [
+                        ScannedFile(
+                            filename=target_path.name,
+                            path=str(target_path),
+                            size=stat.st_size,
+                            extension=target_path.suffix.lower(),
+                        )
+                    ]
+                return None
+
+            single_file_result = await run_file_io(_inspect_local_scan_target, scan_path)
+            if single_file_result is not None:
+                scan_result = single_file_result
+            else:
+                scan_result = await run_file_io(file_service.scan_folder, job.scan_path)
 
         discovered_count = len(scan_result)
         if organize_filter is not None:
@@ -594,6 +624,7 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
         ).model_copy(update={"delete_empty_parent": job.delete_empty_parent})
         dispatched_count = 0
         skipped_count = 0
+        scanned_by_path = {f.path: f for f in scan_result} if is_p115_source else {}
 
         for file_path in files:
             if file_path in processed_paths:
@@ -602,7 +633,7 @@ async def _run_manual_job(service: ManualJobService, job_id: int) -> None:
             # 115 源文件需要构造 file_locator，携带 file_id 以便刮削下载
             file_locator = None
             if is_p115_source:
-                scanned = next((f for f in scan_result if f.path == file_path), None)
+                scanned = scanned_by_path.get(file_path)
                 if scanned is not None:
                     file_locator = _build_file_locator_from_scan(
                         job.scan_locator,

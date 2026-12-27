@@ -34,18 +34,28 @@ class WatcherRepository(BaseRepository):
 
     async def ensure_schema(self) -> None:
         """兼容旧数据库：补齐缺失列（幂等）。"""
+        if self._is_schema_validated():
+            return
         async with self._connect() as db:
             cursor = await db.execute("PRAGMA table_info(watched_folders)")
-            columns = [row[1] for row in await cursor.fetchall()]
-            if "mode" not in columns:
-                await db.execute("ALTER TABLE watched_folders ADD COLUMN mode TEXT DEFAULT 'realtime'")
-            if "output_dir" not in columns:
-                await db.execute("ALTER TABLE watched_folders ADD COLUMN output_dir TEXT")
-            if "provider" not in columns:
-                await db.execute("ALTER TABLE watched_folders ADD COLUMN provider TEXT DEFAULT 'local'")
-            if "file_id" not in columns:
-                await db.execute("ALTER TABLE watched_folders ADD COLUMN file_id TEXT")
-            await db.commit()
+            columns = {row[1] for row in await cursor.fetchall()}
+            if not columns:
+                return
+            altered = False
+            for col_name, col_type in (
+                ("mode", "TEXT DEFAULT 'realtime'"),
+                ("output_dir", "TEXT"),
+                ("provider", "TEXT DEFAULT 'local'"),
+                ("file_id", "TEXT"),
+            ):
+                if col_name not in columns:
+                    await db.execute(
+                        f"ALTER TABLE watched_folders ADD COLUMN {col_name} {col_type}"
+                    )
+                    altered = True
+            if altered:
+                await db.commit()
+        self._mark_schema_validated()
 
     async def insert_folder(
         self, folder_id: str, data: WatchedFolderCreate, created_at: str

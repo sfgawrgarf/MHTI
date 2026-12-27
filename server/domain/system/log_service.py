@@ -281,7 +281,7 @@ class LogService:
                 lines.append(
                     f'"{item.timestamp.isoformat()}","{item.level.value}","{logger_name}","{message}","{request_id}","{user_id}"'
                 )
-            return "\n".join(lines)
+            return "\ufeff" + "\n".join(lines)
         else:
             # JSON 格式
             return json.dumps(

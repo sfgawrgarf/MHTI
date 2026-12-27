@@ -23,6 +23,7 @@ from server.models.organize import OrganizeMode
 from server.models.storage import (
     StorageLocator,
     StorageProvider,
+    is_p115_virtual_path,
     validate_locator_namespace,
 )
 from server.infrastructure.realtime import get_notifier
@@ -42,6 +43,18 @@ def _has_surviving_output(paths: list[tuple[str, str]]) -> bool:
             continue
         if json.dumps(signature(Path(path)), sort_keys=True) == expected:
             return True
+    return False
+
+
+def _has_surviving_remote_output(targets: list[str]) -> bool:
+    for target in targets:
+        if is_p115_virtual_path(target):
+            return True
+        try:
+            validate_media_path(target, must_exist=True, require_file=True)
+            return True
+        except (PathSecurityError, OSError):
+            continue
     return False
 
 
@@ -327,8 +340,15 @@ class ScrapeJobService:
                     if await run_file_io(_has_surviving_output, targets):
                         logger.info(f"文件已有媒体版本记录，跳过监控重复任务: {job.file_path}")
                         return None
+                elif job.file_locator.provider == StorageProvider.P115:
+                    remote_targets = await self._repo.list_completed_remote_targets(
+                        job.file_path, job.file_locator.file_id
+                    )
+                    if await run_file_io(_has_surviving_remote_output, remote_targets):
+                        logger.info(f"115 文件已有成功刮削记录，跳过监控重复任务: {job.file_path}")
+                        return None
 
-        job_id = str(uuid.uuid4())[:8]
+        job_id = uuid.uuid4().hex
         now = datetime.now()
 
         # 序列化高级设置
@@ -828,16 +848,39 @@ async def _run_record_operation(service: ScrapeJobService, job: ScrapeJob) -> No
     try:
         result = await asyncio.wait_for(call, timeout=timeout)
     except asyncio.TimeoutError:
-        message = f"记录处理超时（超过 {timeout} 秒）"
+        elapsed = (datetime.now() - started).total_seconds()
+        await history.flush_and_clear_log_cache(record_id)
+        record = await history.get_record(record_id)
+        existing_logs = list(record.scrape_logs or []) if record else []
+        step_name = resolve_timeout_step(existing_logs)
+        message = build_timeout_message(step_name, timeout)
+        try:
+            await record_scrape_timeout(
+                history_service=history,
+                record_id=record_id,
+                logs=existing_logs,
+                step_name=step_name,
+                timeout_seconds=timeout,
+                elapsed=elapsed,
+            )
+        except Exception as log_error:
+            logger.error(f"Record operation {job.id} timeout log write failed: {log_error}")
         await history.update_record(
-            record_id, status=TaskStatus.TIMEOUT, error_message=message,
+            record_id,
+            status=TaskStatus.TIMEOUT,
+            error_message=message,
+            timeout_step=step_name,
             timeout_seconds=timeout,
-            duration_seconds=(datetime.now() - started).total_seconds(),
+            duration_seconds=elapsed,
         )
         await service.update_job(
-            job.id, status=ScrapeJobStatus.TIMEOUT,
-            finished_at=datetime.now(), error_message=message,
+            job.id,
+            status=ScrapeJobStatus.TIMEOUT,
+            finished_at=datetime.now(),
+            error_message=message,
         )
+        await get_notifier().notify_failed(job.id, message)
+        await history.flush_and_clear_log_cache(record_id)
         return
     if result.get("status") == "pending_action":
         await service.update_job(job.id, status=ScrapeJobStatus.PENDING_ACTION,
@@ -883,7 +926,7 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
     notifier = get_notifier()
 
     # 获取超时配置
-    config_service = ConfigService()
+    config_service = ConfigService(db_path=service.db_path)
     system_config = await config_service.get_system_config()
     timeout_seconds = system_config.task_timeout
 
@@ -905,14 +948,24 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
         task_name = f"文件刮削任务 #{job_id}"
         task_source = TaskSource.MANUAL
 
-    history_service = HistoryService()
-    scraped_file_service = ScrapedFileService()
+    history_service = HistoryService(db_path=service.db_path)
+    scraped_file_service = ScrapedFileService(db_path=service.db_path)
     scraper = get_scraper_service()
 
-    # 计算文件指纹
+    # 计算文件指纹（115 虚拟路径无本地文件，本地路径走有界文件 I/O 线程池）
     from server.infrastructure.file_journal import signature, verified_input
-    source_signature = signature(Path(job.file_path))
-    file_fingerprint = calculate_fingerprint(job.file_path)
+    is_p115_source = (
+        job.file_locator is not None
+        and job.file_locator.provider == StorageProvider.P115
+    ) or is_p115_virtual_path(job.file_path)
+    if is_p115_source:
+        source_signature = None
+        file_fingerprint = None
+    else:
+        source_signature, file_fingerprint = await run_file_io(
+            lambda p: (signature(Path(p)), calculate_fingerprint(p)),
+            job.file_path,
+        )
 
     # 冲突解决/重试沿用原历史记录，普通扫描才创建新记录。
     if job.continuation_history_id:
@@ -1254,8 +1307,8 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
             # 发送失败通知
             await notifier.notify_failed(job_id, result.message or "未知错误")
 
-        # 清理日志缓存
-        history_service.clear_log_cache(record_id)
+        # 刷新并清理日志缓存
+        await history_service.flush_and_clear_log_cache(record_id)
 
     except asyncio.TimeoutError:
         timeout_msg = build_timeout_message(current_step_name, timeout_seconds)
@@ -1311,7 +1364,7 @@ async def _run_scrape_job(service: ScrapeJobService, job_id: str) -> None:
         )
         # 发送失败通知
         await notifier.notify_failed(job_id, error_msg)
-        history_service.clear_log_cache(record_id)
+        await history_service.flush_and_clear_log_cache(record_id)
 
     logger.info(f"ScrapeJob {job_id} completed with status: {job.status}")
 

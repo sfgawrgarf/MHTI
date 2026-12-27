@@ -416,6 +416,14 @@ async def _create_job_tables(db: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_scrape_jobs_history_record "
         "ON scrape_jobs(history_record_id)"
     )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scrape_jobs_file_status "
+        "ON scrape_jobs(file_path, status)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scrape_jobs_continuation_history "
+        "ON scrape_jobs(continuation_history_id)"
+    )
 
     # Scraped files table
     await db.execute("""
@@ -432,11 +440,13 @@ async def _create_job_tables(db: aiosqlite.Connection) -> None:
             history_record_id TEXT
         )
     """)
-    await db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_scraped_files_source ON scraped_files(source_path)"
-    )
+    await db.execute("DROP INDEX IF EXISTS idx_scraped_files_source")
     await _add_missing_columns(db, "scraped_files", (("target_signature", "TEXT"), ("source_signature", "TEXT")))
     await db.execute("CREATE INDEX IF NOT EXISTS idx_scraped_files_target ON scraped_files(target_path)")
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scraped_files_history_record "
+        "ON scraped_files(history_record_id)"
+    )
 
 
 async def _create_watcher_tables(db: aiosqlite.Connection) -> None:

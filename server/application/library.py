@@ -58,8 +58,26 @@ class FolderScanUseCase:
                 locator.path or folder_path,
                 locator=locator,
             )
-            # 115 文件没有本地指纹，直接返回
-            return locator.path or folder_path, files, 0
+            display_path = locator.path or folder_path
+            if not exclude_scraped or not files:
+                return display_path, files, 0
+            get_remote_sources = getattr(
+                self._history_service, "get_scraped_remote_sources", None
+            )
+            if not callable(get_remote_sources):
+                return display_path, files, 0
+            matched_paths, matched_file_ids = await get_remote_sources(
+                [f.path for f in files],
+                [f.file_id for f in files if f.file_id],
+            )
+            filtered_files = [
+                f for f in files
+                if not (
+                    (f.file_id and f.file_id in matched_file_ids)
+                    or f.path in matched_paths
+                )
+            ]
+            return display_path, filtered_files, len(files) - len(filtered_files)
 
         files = await run_file_io(self._file_service.scan_folder, folder_path)
 

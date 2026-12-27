@@ -58,11 +58,12 @@ def setup_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=400,
             content={
+                "detail": str(exc),
                 "error": {
                     "code": ErrorCode.INVALID_PATH.value,
                     "message": str(exc),
                     "details": {},
-                }
+                },
             },
         )
 
@@ -81,11 +82,12 @@ def setup_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=500,
             content={
+                "detail": "服务器内部错误",
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR.value,
                     "message": "服务器内部错误",
                     "details": {},
-                }
+                },
             },
         )
 
@@ -101,9 +103,9 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         """Process request and log details."""
         start_time = time.perf_counter()
 
-        # Skip logging for health checks and static files
+        # Skip logging for health checks (/health, /health/live, /health/ready) and static files
         path = request.url.path
-        if path in ("/health", "/favicon.ico") or path.startswith("/static"):
+        if path == "/favicon.ico" or path.startswith(("/health", "/static")):
             return await call_next(request)
 
         # Process request

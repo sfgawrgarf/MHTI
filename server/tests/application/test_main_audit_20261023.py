@@ -55,13 +55,13 @@ async def test_frequent_pings_do_not_postpone_session_revalidation(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second", [0, 58, 59])
-async def test_scheduler_recovers_from_one_failed_finish_write(temp_db, monkeypatch, second):
+async def test_scheduler_recovers_from_one_failed_finish_write(temp_db, tmp_path, monkeypatch, second):
     async with aiosqlite.connect(temp_db) as db:
         await create_all_tables(db)
         await db.commit()
     service = SchedulerService(db_path=temp_db)
     scheduled = await service.create_task(ScheduledTaskCreate(
-        name='audit', folder_path='/media', cron_expression='* * * * *'))
+        name='audit', folder_path=str(tmp_path / 'media'), cron_expression='* * * * *'))
     # Anchor to the persisted cron occurrence, never the wall-clock seconds.
     assert scheduled.next_run is not None
     now = scheduled.next_run + timedelta(seconds=second)

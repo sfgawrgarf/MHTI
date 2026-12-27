@@ -142,8 +142,8 @@ export function useDirectoryBrowser() {
       applyResponse(response, p)
     } catch (error: unknown) {
       if (token !== loadToken) return
-      const err = error as { response?: { data?: { error?: { message?: string } } } }
-      message.error(err?.response?.data?.error?.message || '加载目录失败')
+      const err = error as { response?: { data?: { detail?: string; error?: { message?: string } } } }
+      message.error(err?.response?.data?.error?.message || err?.response?.data?.detail || '加载目录失败')
       console.error(error)
     } finally {
       if (token === loadToken) loading.value = false

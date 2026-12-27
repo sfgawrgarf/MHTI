@@ -222,12 +222,27 @@ api.interceptors.request.use(
   }
 )
 
+function normalizeErrorPayload(error: AxiosError): string {
+  const data = error.response?.data as
+    | { detail?: string; error?: { message?: string } }
+    | undefined
+  if (data && typeof data === 'object') {
+    if (!data.detail && data.error?.message) {
+      data.detail = data.error.message
+    } else if (data.detail && !data.error) {
+      data.error = { message: data.detail }
+    }
+  }
+  return data?.detail || data?.error?.message || error.message || '请求失败'
+}
+
 // 响应拦截器
 api.interceptors.response.use(
   (response) => {
     return response
   },
   async (error: AxiosError) => {
+    const normalizedMessage = normalizeErrorPayload(error)
     const originalRequest = error.config as SessionRequest
 
     // 401 未授权处理
@@ -284,8 +299,7 @@ api.interceptors.response.use(
     }
 
     // 其他错误处理
-    const message = (error.response?.data as { detail?: string })?.detail || error.message || '请求失败'
-    console.error('[API] 请求错误:', message)
+    console.error('[API] 请求错误:', normalizedMessage)
     return Promise.reject(error)
   }
 )

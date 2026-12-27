@@ -118,7 +118,7 @@ async def test_shutdown_flush_overrides_log_backoff():
 @pytest.mark.asyncio
 async def test_scheduler_rename_preserves_due_occurrence(audit_env):
     scheduler = SchedulerService(audit_env.db)
-    task = await scheduler.create_task(ScheduledTaskCreate(name="old", folder_path="/in", cron_expression="0 0 * * *"))
+    task = await scheduler.create_task(ScheduledTaskCreate(name="old", folder_path=str(audit_env.source.parent), cron_expression="0 0 * * *"))
     due = datetime.now() - timedelta(minutes=1)
     await scheduler._repo.update_task(task_id=task.id, name=task.name, folder_path=task.folder_path,
                                       cron_expression=task.cron_expression, enabled=True, next_run=due.isoformat())
@@ -188,7 +188,7 @@ async def test_invalid_disabled_schedule_returns_client_error(audit_env):
 
     service = SchedulerService(audit_env.db)
     task = await service.create_task(ScheduledTaskCreate(
-        name="never", folder_path="/in", cron_expression="0 0 31 2 *", enabled=False))
+        name="never", folder_path=str(audit_env.source.parent), cron_expression="0 0 31 2 *", enabled=False))
     with pytest.raises(HTTPException) as caught:
         await toggle_task(task.id, service)
     assert caught.value.status_code == 400

@@ -22,12 +22,14 @@ export interface UseLogFeedOptions {
   extraQuery?: () => Partial<LogQuery>
   /** 自动刷新间隔（毫秒）；不传则不启用，自动挂载/卸载 */
   autoRefreshInterval?: number
+  /** 是否在挂载时自动启动定时刷新（默认 true；隐藏 tab 场景可设为 false 由调用方按可见性控制） */
+  autoStart?: boolean
 }
 
 /** 后端 detail 优先：拦截器只 reject 原始 axios error */
 function describeError(err: unknown, fallback: string): string {
-  const e = err as { response?: { data?: { detail?: string } }; message?: string }
-  return e?.response?.data?.detail || e?.message || fallback
+  const e = err as { response?: { data?: { detail?: string; error?: { message?: string } } }; message?: string }
+  return e?.response?.data?.detail || e?.response?.data?.error?.message || e?.message || fallback
 }
 
 export function useLogFeed(options: UseLogFeedOptions = {}) {
@@ -103,28 +105,63 @@ export function useLogFeed(options: UseLogFeedOptions = {}) {
   const warningCount = computed(() => stats.value?.by_level?.WARNING || 0)
   const infoCount = computed(() => stats.value?.by_level?.INFO || 0)
 
-  // 自动刷新
+  // 自动刷新（页面隐藏时暂停轮询，恢复可见时续跑）
   let refreshTimer: number | null = null
+  let autoRefreshDesired = false
 
-  const startAutoRefresh = () => {
-    if (!options.autoRefreshInterval || refreshTimer) return
-    refreshTimer = window.setInterval(() => {
-      if (!loading.value) {
-        loadLogs()
-      }
-    }, options.autoRefreshInterval)
-  }
+  const isDocumentHidden = (): boolean =>
+    typeof document !== 'undefined' && document.visibilityState === 'hidden'
 
-  const stopAutoRefresh = () => {
+  const clearRefreshTimer = () => {
     if (refreshTimer) {
       clearInterval(refreshTimer)
       refreshTimer = null
     }
   }
 
+  const ensureRefreshTimer = () => {
+    if (!options.autoRefreshInterval || refreshTimer || isDocumentHidden()) return
+    refreshTimer = window.setInterval(() => {
+      if (!loading.value && !isDocumentHidden()) {
+        loadLogs()
+      }
+    }, options.autoRefreshInterval)
+  }
+
+  const handleVisibilityChange = () => {
+    if (isDocumentHidden()) {
+      clearRefreshTimer()
+    } else if (autoRefreshDesired) {
+      ensureRefreshTimer()
+    }
+  }
+
+  const startAutoRefresh = () => {
+    if (!options.autoRefreshInterval) return
+    autoRefreshDesired = true
+    ensureRefreshTimer()
+  }
+
+  const stopAutoRefresh = () => {
+    autoRefreshDesired = false
+    clearRefreshTimer()
+  }
+
   if (options.autoRefreshInterval) {
-    onMounted(startAutoRefresh)
-    onUnmounted(stopAutoRefresh)
+    onMounted(() => {
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+      }
+      if (options.autoStart !== false) {
+        startAutoRefresh()
+      }
+    })
+    onUnmounted(() => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      }
+      stopAutoRefresh()
+    })
   }
 
   return {

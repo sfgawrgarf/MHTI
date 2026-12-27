@@ -36,17 +36,20 @@ class ScraperMetadataResolver:
         Returns:
             添加了详情信息的搜索结果列表。
         """
-        async def fetch_details(result: TMDBSearchResult) -> TMDBSearchResult:
-            try:
-                series = await self.tmdb_service.get_series_by_api(result.id)
-                if series:
-                    result.number_of_seasons = series.number_of_seasons
-                    result.number_of_episodes = series.number_of_episodes
-            except Exception as e:
-                logger.warning(f"获取剧集 {result.id} 详情失败: {e}")
-            return result
+        semaphore = asyncio.Semaphore(5)
 
-        # 并行获取所有结果的详情
+        async def fetch_details(result: TMDBSearchResult) -> TMDBSearchResult:
+            async with semaphore:
+                try:
+                    series = await self.tmdb_service.get_series_by_api(result.id)
+                    if series:
+                        result.number_of_seasons = series.number_of_seasons
+                        result.number_of_episodes = series.number_of_episodes
+                except Exception as e:
+                    logger.warning(f"获取剧集 {result.id} 详情失败: {e}")
+                return result
+
+        # 受控并发获取所有结果的详情，避免触发 TMDB 429 限流
         enriched = await asyncio.gather(*[fetch_details(r) for r in results])
         return list(enriched)
 

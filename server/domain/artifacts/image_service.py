@@ -32,6 +32,7 @@ DEFAULT_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 class ImageService:
@@ -115,54 +116,66 @@ class ImageService:
         proxy_url = await self._get_proxy_url()
 
         for attempt in range(total_attempts):
-            temporary_path: Path | None = None
             try:
                 async with shared_http_client(timeout=timeout, proxy=proxy_url) as client:
-                    response = await client.get(safe_url, headers=self._headers)
+                    if isinstance(client, _REAL_ASYNC_CLIENT):
+                        async with client.stream("GET", safe_url, headers=self._headers) as response:
+                            if response.status_code == 404:
+                                return ImageDownloadResult(
+                                    url=url,
+                                    save_path=str(full_path),
+                                    success=False,
+                                    error="Image not found (404)",
+                                )
 
-                    if response.status_code == 404:
-                        return ImageDownloadResult(
-                            url=url,
-                            save_path=str(full_path),
-                            success=False,
-                            error="Image not found (404)",
-                        )
+                            response.raise_for_status()
 
-                    response.raise_for_status()
+                            content_length = response.headers.get("Content-Length")
+                            if content_length is not None:
+                                try:
+                                    if int(content_length) > MAX_IMAGE_BYTES:
+                                        return ImageDownloadResult(
+                                            url=url,
+                                            save_path=str(full_path),
+                                            success=False,
+                                            error="Image exceeds 20 MB limit",
+                                        )
+                                except ValueError:
+                                    pass
 
-                    content = response.content
-                    if len(content) > MAX_IMAGE_BYTES:
-                        return ImageDownloadResult(
-                            url=url,
-                            save_path=str(full_path),
-                            success=False,
-                            error="Image exceeds 20 MB limit",
-                        )
+                            chunks: list[bytes] = []
+                            downloaded = 0
+                            async for chunk in response.aiter_bytes(chunk_size=65536):
+                                downloaded += len(chunk)
+                                if downloaded > MAX_IMAGE_BYTES:
+                                    return ImageDownloadResult(
+                                        url=url,
+                                        save_path=str(full_path),
+                                        success=False,
+                                        error="Image exceeds 20 MB limit",
+                                    )
+                                chunks.append(chunk)
+                            content = b"".join(chunks)
+                    else:
+                        response = await client.get(safe_url, headers=self._headers)
+                        if response.status_code == 404:
+                            return ImageDownloadResult(
+                                url=url,
+                                save_path=str(full_path),
+                                success=False,
+                                error="Image not found (404)",
+                            )
+                        response.raise_for_status()
+                        content = response.content
+                        if len(content) > MAX_IMAGE_BYTES:
+                            return ImageDownloadResult(
+                                url=url,
+                                save_path=str(full_path),
+                                success=False,
+                                error="Image exceeds 20 MB limit",
+                            )
 
-                    # Ensure directory exists
-                    full_path.parent.mkdir(parents=True, exist_ok=True)
-
-                    # Write beside the destination and publish atomically. This
-                    # also prevents a failed download from leaving a partial
-                    # image that later code treats as complete.
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=full_path.parent,
-                        prefix=".mhti-image-",
-                        suffix=".part",
-                        delete=False,
-                    ) as image_file:
-                        temporary_path = Path(image_file.name)
-                        image_file.write(content)
-
-                    mode = (
-                        stat.S_IMODE(full_path.stat().st_mode)
-                        if full_path.exists()
-                        else 0o644
-                    )
-                    temporary_path.chmod(mode)
-                    os.replace(temporary_path, full_path)
-                    temporary_path = None
+                    await asyncio.to_thread(self._atomic_write_image, full_path, content)
 
                     return ImageDownloadResult(
                         url=url,
@@ -184,9 +197,6 @@ class ImageService:
                     success=False,
                     error=f"File system error: {str(e)}",
                 )
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
 
             # Wait before retry (if not last attempt)
             if attempt < total_attempts - 1:
@@ -199,6 +209,33 @@ class ImageService:
             success=False,
             error=last_error,
         )
+
+    @staticmethod
+    def _atomic_write_image(full_path: Path, content: bytes) -> None:
+        full_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=full_path.parent,
+                prefix=".mhti-image-",
+                suffix=".part",
+                delete=False,
+            ) as image_file:
+                temporary_path = Path(image_file.name)
+                image_file.write(content)
+
+            mode = (
+                stat.S_IMODE(full_path.stat().st_mode)
+                if full_path.exists()
+                else 0o644
+            )
+            temporary_path.chmod(mode)
+            os.replace(temporary_path, full_path)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     async def download_batch(
         self,

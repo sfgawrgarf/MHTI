@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from server.application.file_io import run_file_io
 from server.application.history_service import HistoryService, split_record_folder_path
 from server.application.manual_job_service import ManualJobService
 from server.application.scraped_file_service import ScrapedFileService
@@ -47,11 +48,12 @@ _SCOPE_SOURCE = "source"
 _SCOPE_ORGANIZED = "organized"
 _SCOPE_ALL = "all"
 
-# 「刮削产物」包含的角色：整理后的视频 + 元数据（nfo / 图片）
+# 「刮削产物」包含的角色：整理后的视频 + 元数据（nfo / 图片 / 同集外挂字幕）
 _ORGANIZED_ROLES = {HistoryFileRole.ORGANIZED, HistoryFileRole.METADATA}
 
 # 元数据目录里与记录相关的文件后缀
 _METADATA_SUFFIXES = {".nfo", ".jpg", ".jpeg", ".png", ".webp"}
+_SUBTITLE_SUFFIXES = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
 
 # 目录扫描时忽略的系统垃圾文件（否则会误判为「同目录还有其他集」）
 _JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
@@ -122,32 +124,39 @@ class HistoryFileService:
                 entry.deletable = False
                 entry.reason = "该路径已被其他发布替换，不能由旧记录删除"
 
-        # 元数据（nfo / 图片）：产物视频所在系列与季的目录名在元数据目录下是同构的
+        # 元数据（nfo / 图片 / 外挂字幕）：产物视频所在系列与季的目录名在元数据目录下是同构的
         target_entry = next(
             (entry for entry in entries if entry.role == HistoryFileRole.ORGANIZED), None
         )
         target_path = target_entry.path if target_entry and target_entry.deletable else None
-        if target_entry and Path(target_entry.path).is_symlink():
-            referent = Path(target_entry.path).resolve()
+        if target_entry and await run_file_io(Path(target_entry.path).is_symlink):
+            referent = await run_file_io(Path(target_entry.path).resolve)
             for entry in entries:
                 if entry.role == HistoryFileRole.SOURCE and Path(entry.path) == referent:
                     entry.requires_product_removal = True
         if target_path:
             try:
-                safe_metadata_root = validate_media_path(metadata_root or str(Path(target_path).parent.parent.parent))
-                safe_target_path = validate_media_file_entry(target_path)
+                safe_metadata_root = await run_file_io(
+                    validate_media_path,
+                    metadata_root or str(Path(target_path).parent.parent.parent),
+                )
+                safe_target_path = await run_file_io(validate_media_file_entry, target_path)
             except PathSecurityError:
                 safe_metadata_root = None
                 safe_target_path = None
             if safe_metadata_root and safe_target_path:
-                metadata_paths = self._metadata_files(
+                metadata_paths = await run_file_io(
+                    self._metadata_files,
                     safe_target_path,
-                    safe_metadata_root, include_shared=include_shared_metadata,
+                    safe_metadata_root,
+                    include_shared=include_shared_metadata,
                 )
             else:
                 metadata_paths = []
             for path in metadata_paths:
-                self._append(entries, seen, str(path), HistoryFileRole.METADATA, roots)
+                await run_file_io(
+                    self._append, entries, seen, str(path), HistoryFileRole.METADATA, roots
+                )
 
         return HistoryFileListResponse(
             record_id=record_id,
@@ -199,11 +208,11 @@ class HistoryFileService:
         season_dir = series_dir / season_name
         episode_files = self._episode_metadata(target, season_dir)
         if target.parent.is_dir() and any(
-            sibling != target and sibling.stem == target.stem and sibling.is_file()
+            sibling != target and sibling.stem == target.stem and (sibling.is_file() or sibling.is_symlink())
             and sibling.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
             for sibling in target.parent.iterdir()
         ):
-            episode_files = []  # Another container/version still uses these NFO/images.
+            episode_files = []  # Another container/version still uses these NFO/images/subtitles.
         files = list(episode_files)
         if include_shared or self._is_single_episode_season(target, episode_files, season_dir):
             files.extend(self._season_metadata(season_dir))
@@ -212,12 +221,29 @@ class HistoryFileService:
         return files
 
     @staticmethod
-    def _episode_metadata(target: Path, season_dir: Path) -> list[Path]:
-        if not season_dir.is_dir():
-            return []
-        return sorted(path for path in season_dir.iterdir() if path.is_file()
-                      and path.stem in {target.stem, f"{target.stem}-thumb"}
-                      and path.suffix.lower() in _METADATA_SUFFIXES)
+    def _is_episode_subtitle(path: Path, video_stem: str) -> bool:
+        return (
+            path.suffix.lower() in _SUBTITLE_SUFFIXES
+            and (path.stem == video_stem or path.name.startswith(f"{video_stem}."))
+        )
+
+    @classmethod
+    def _episode_metadata(cls, target: Path, season_dir: Path) -> list[Path]:
+        discovered: dict[Path, None] = {}
+        if season_dir.is_dir():
+            for path in sorted(season_dir.iterdir()):
+                if not path.is_file():
+                    continue
+                if (
+                    path.stem in {target.stem, f"{target.stem}-thumb"}
+                    and path.suffix.lower() in _METADATA_SUFFIXES
+                ) or cls._is_episode_subtitle(path, target.stem):
+                    discovered[path] = None
+        if target.parent.is_dir() and target.parent != season_dir:
+            for path in sorted(target.parent.iterdir()):
+                if path.is_file() and cls._is_episode_subtitle(path, target.stem):
+                    discovered[path] = None
+        return list(discovered.keys())
 
     @staticmethod
     def _season_metadata(season_dir: Path) -> list[Path]:
@@ -258,7 +284,13 @@ class HistoryFileService:
         if not folder.is_dir():
             return False
         walker = folder.rglob("*") if recursive else folder.iterdir()
-        return any(path.is_file() and path.name not in _JUNK_NAMES and path not in ignored for path in walker)
+        return any(
+            (path.is_file() or path.is_symlink())
+            and not path.is_dir()
+            and path.name not in _JUNK_NAMES
+            and path not in ignored
+            for path in walker
+        )
 
     def _append(
         self,
@@ -281,24 +313,25 @@ class HistoryFileService:
     def _describe(self, path_str: str, role: HistoryFileRole, roots: list[Path]) -> HistoryFileEntry:
         """判定单个文件是否可删，并把原因写给用户看。"""
         path = Path(path_str)
+        is_link = path.is_symlink()
 
-        if not path.exists():
+        if not is_link and not path.exists():
             return HistoryFileEntry(
                 path=path_str, role=role, exists=False, deletable=False, reason="文件不存在",
             )
-        if path.is_dir():
+        if path.is_dir() and not is_link:
             return HistoryFileEntry(
                 path=path_str, role=role, exists=True, deletable=False,
                 reason="目录不会被删除",
             )
 
         try:
-            safe_path = validate_media_path(
-                path_str,
-                must_exist=True,
-                require_file=True,
+            entry_path = validate_media_file_entry(path_str)
+            size = (
+                entry_path.stat().st_size
+                if entry_path.exists()
+                else entry_path.lstat().st_size
             )
-            size = safe_path.stat().st_size
         except (OSError, PathSecurityError):
             return HistoryFileEntry(
                 path=path_str, role=role, exists=True, deletable=False,
@@ -311,9 +344,9 @@ class HistoryFileService:
                 reason="未配置整理目录，无法校验路径",
             )
         for root in roots:
-            if path == root:
+            if entry_path == root or path == root:
                 break
-            if path.is_relative_to(root):
+            if entry_path.is_relative_to(root) or path.is_relative_to(root):
                 return HistoryFileEntry(
                     path=path_str, role=role, exists=True, size=size, deletable=True,
                 )
@@ -343,12 +376,30 @@ class HistoryFileService:
         for raw in split_record_folder_path(folder_path):
             if not raw:
                 continue
-            path = _resolved(raw)
-            roots.append(path.parent if path.is_file() else path)
+            raw_obj = Path(raw)
+            if raw_obj.is_symlink():
+                roots.append(_resolved(str(raw_obj.parent)))
+            else:
+                path = _resolved(raw)
+                roots.append(path.parent if path.is_file() else path)
 
         return [r for r in roots if str(r) not in ("", ".")]
 
     # ---- 删除 ----
+
+    @staticmethod
+    def _unlink_verified_entry(entry_path: str, product_path: str | None, is_source: bool) -> tuple[Path, dict | None]:
+        safe_path = validate_media_file_entry(entry_path)
+        if is_source and product_path and Path(product_path).is_symlink() and Path(product_path).resolve() == safe_path:
+            raise OSError("媒体库软链接仍引用该源文件，请先删除整理产物")
+        return safe_path, signature(safe_path)
+
+    @staticmethod
+    def _perform_locked_unlink(safe_path: Path, expected_signature: dict | None) -> None:
+        with path_operation_lock(safe_path):
+            if signature(safe_path) != expected_signature:
+                raise OSError("文件已被新的发布替换，已保留文件")
+            safe_path.unlink()
 
     async def delete_files(
         self,
@@ -392,10 +443,12 @@ class HistoryFileService:
                 )
                 continue
             try:
-                safe_path = validate_media_file_entry(entry.path)
-                if entry.role == HistoryFileRole.SOURCE and product and Path(product).is_symlink() and Path(product).resolve() == safe_path:
-                    raise OSError("媒体库软链接仍引用该源文件，请先删除整理产物")
-                expected_signature = signature(safe_path)
+                safe_path, expected_signature = await run_file_io(
+                    self._unlink_verified_entry,
+                    entry.path,
+                    product,
+                    entry.role == HistoryFileRole.SOURCE,
+                )
                 if entry.role == HistoryFileRole.SOURCE and not await self._scraped_file_service.can_delete_source(record_id, entry.path):
                     raise OSError("源文件身份已变化，已保留文件")
                 ownership_path = product if entry.role == HistoryFileRole.METADATA else entry.path
@@ -404,10 +457,7 @@ class HistoryFileService:
                     allow_unregistered=entry.role == HistoryFileRole.SOURCE,
                 ):
                     raise OSError("产物归属已变更，已保留文件")
-                with path_operation_lock(safe_path):
-                    if signature(safe_path) != expected_signature:
-                        raise OSError("文件已被新的发布替换，已保留文件")
-                    safe_path.unlink()
+                await run_file_io(self._perform_locked_unlink, safe_path, expected_signature)
             except (OSError, PathSecurityError) as exc:  # 权限、占用、路径失效等
                 logger.warning("删除文件失败 %s: %s", entry.path, exc)
                 results.append(

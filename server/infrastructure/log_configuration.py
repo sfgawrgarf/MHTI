@@ -29,4 +29,6 @@ class LoggingRuntime:
                 self.file_handler.setLevel(level if config.file_enabled else disabled)
             finally:
                 self.file_handler.release()
-        self.database_handler.setLevel(level if config.db_enabled else disabled)
+        self.database_handler.setLevel(
+            max(level, logging.WARNING) if config.db_enabled else disabled
+        )
