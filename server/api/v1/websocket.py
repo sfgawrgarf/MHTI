@@ -116,13 +116,16 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             if msg_type == "ping":
-                # 客户端心跳响应
+                # 客户端心跳请求，刷新活跃时间并回复 pong
                 last_pong_time = asyncio.get_event_loop().time()
-                # 响应 pong
                 try:
                     await manager.send_to_client(client_id, {"type": "pong"})
                 except Exception as e:
                     logger.warning(f"[{client_id}] 发送 pong 失败: {e}")
+
+            elif msg_type == "pong":
+                # 客户端响应服务端 ping，仅刷新活跃时间，不回发消息避免循环
+                last_pong_time = asyncio.get_event_loop().time()
 
             elif msg_type == "subscribe":
                 # 订阅任务进度

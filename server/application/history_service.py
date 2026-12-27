@@ -113,7 +113,7 @@ class HistoryService:
         """Create a new history record."""
         await self._ensure_db()
 
-        record_id = str(uuid.uuid4())[:8]
+        record_id = uuid.uuid4().hex
         now = datetime.now()
 
         # 序列化 conflict_data
@@ -181,6 +181,7 @@ class HistoryService:
         manual_job_id: int | None = None,
         search: str | None = None,
         status: TaskStatus | None = None,
+        conflict_type: HistoryConflictType | None = None,
     ) -> tuple[list[HistoryRecord], int]:
         """List history records with pagination, search and status filter.
 
@@ -190,12 +191,16 @@ class HistoryService:
         """
         await self._ensure_db()
 
+        filters = {}
+        if conflict_type is not None:
+            filters["conflict_type"] = conflict_type
         rows, total = await self._repo.list_records(
             limit=limit,
             offset=offset,
             manual_job_id=manual_job_id,
             search=search,
             status=status,
+            **filters,
         )
         records = [self._row_to_record(row) for row in rows]
         return records, total
@@ -226,6 +231,17 @@ class HistoryService:
         await self._ensure_db()
 
         return await self._repo.get_fingerprints(fingerprints)
+
+    async def get_scraped_remote_sources(
+        self, paths: list[str], file_ids: list[str]
+    ) -> tuple[set[str], set[str]]:
+        """查询已成功刮削的 115 远端文件路径和 file_id 集合。"""
+        if not paths and not file_ids:
+            return set(), set()
+
+        await self._ensure_db()
+
+        return await self._repo.get_scraped_remote_sources(paths, file_ids)
 
     async def delete_record(self, record_id: str) -> bool:
         """Mark a history record as deleted while retaining its audit trail."""
@@ -413,7 +429,7 @@ class HistoryService:
                 neutralize_csv_formula(record.error_message or ""),
             ])
 
-        return output.getvalue()
+        return "\ufeff" + output.getvalue()
 
     def _row_to_record(self, row) -> HistoryRecord:
         """Convert database row to HistoryRecord."""

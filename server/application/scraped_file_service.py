@@ -27,7 +27,7 @@ class ScrapedFileService:
 
     async def _add_record(self, data: ScrapedFileCreate, source_signature: dict | None,
                           expected_job_id: str | None, target_signature=None) -> ScrapedFile:
-        record_id = str(uuid.uuid4())[:8]
+        record_id = uuid.uuid4().hex
         now = datetime.now()
 
         await self._repo.upsert_record(

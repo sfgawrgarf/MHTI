@@ -628,6 +628,7 @@ class P115Service:
 
         page_size = 100
         offset = 0
+        current_path_resolved = current_path
         while True:
             response = await self._call_browse_api(
                 client.fs_files,
@@ -644,15 +645,16 @@ class P115Service:
             if not rows:
                 break
 
-            current_path_resolved, _parent_path, _current_fid, _parent_fid = await self._call_browse_api(
-                self._resolve_browse_paths,
-                client=client,
-                response=response,
-                directory_id=directory_id,
-                requested_path=current_path,
-                error_path=current_path,
-                validate_response=False,
-            )
+            if offset == 0:
+                current_path_resolved, _parent_path, _current_fid, _parent_fid = await self._call_browse_api(
+                    self._resolve_browse_paths,
+                    client=client,
+                    response=response,
+                    directory_id=directory_id,
+                    requested_path=current_path,
+                    error_path=current_path,
+                    validate_response=False,
+                )
 
             for row in rows:
                 if not isinstance(row, dict):

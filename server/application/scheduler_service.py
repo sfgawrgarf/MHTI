@@ -8,6 +8,7 @@ from pathlib import Path
 
 from croniter import croniter
 
+from server.common.path_security import PathSecurityError, validate_media_path
 from server.infrastructure.db import DATABASE_PATH
 from server.infrastructure.repositories.scheduler_repository import SchedulerRepository
 from server.models.scheduler import (
@@ -15,8 +16,10 @@ from server.models.scheduler import (
     ScheduledTaskCreate,
     ScheduledTaskUpdate,
 )
+from server.models.storage import is_p115_virtual_path
 
 logger = logging.getLogger(__name__)
+SCHEDULER_POLL_INTERVAL_SECONDS = 5.0
 
 
 class SchedulerService:
@@ -27,12 +30,29 @@ class SchedulerService:
         self.db_path = db_path or DATABASE_PATH
         self._repo = SchedulerRepository(db_path)
         self._task: asyncio.Task | None = None
+        self._wake_event = asyncio.Event()
         self._pending_finishes: dict[str, tuple[dict, datetime, str | None]] = {}
+
+    def _wake(self) -> None:
+        self._wake_event.set()
+
+    @staticmethod
+    def _validate_folder_path(folder_path: str) -> str:
+        raw = (folder_path or "").strip()
+        if not raw:
+            raise PathSecurityError("目录路径不能为空")
+        if is_p115_virtual_path(raw):
+            return raw.rstrip("/") or "/115网盘"
+        normalized = validate_media_path(raw)
+        if normalized.exists() and not normalized.is_dir():
+            raise PathSecurityError(f"定时任务路径不是目录: {normalized}")
+        return str(normalized)
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
         await self._repo.recover_running(datetime.now())
+        self._wake_event.clear()
         self._task = asyncio.create_task(self._run(), name="mhti-scheduler")
 
     async def stop(self) -> None:
@@ -45,6 +65,7 @@ class SchedulerService:
         last_backup_cleanup = None
         cleanup_interval = 3600
         while True:
+            self._wake_event.clear()
             try:
                 if last_backup_cleanup is None or (datetime.now() - last_backup_cleanup).total_seconds() >= cleanup_interval:
                     from server.application.correction_service import cleanup_expired_correction_backups
@@ -60,7 +81,21 @@ class SchedulerService:
                 raise
             except Exception:
                 logger.exception("定时调度失败，将在下一轮重试")
-            await asyncio.sleep(1)
+            await self._wait_for_next_poll()
+
+    async def _wait_for_next_poll(self) -> None:
+        sleep_task = asyncio.create_task(asyncio.sleep(SCHEDULER_POLL_INTERVAL_SECONDS))
+        wake_task = asyncio.create_task(self._wake_event.wait())
+        done, pending = await asyncio.wait(
+            {sleep_task, wake_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            task.result()
 
     async def tick_once(self, now: datetime | None = None) -> None:
         now = now or datetime.now()
@@ -86,13 +121,13 @@ class SchedulerService:
         from server.application.manual_job_service import ManualJobService
         from server.domain.system.config_service import ConfigService
         from server.models.manual_job import ManualJobCreate, LinkMode
-        from server.models.storage import StorageLocator, StorageProvider, is_p115_virtual_path
+        from server.models.storage import StorageLocator, StorageProvider
 
         config_service = ConfigService(db_path=self.db_path)
         config = await config_service.get_organize_config()
         if not config.organize_dir:
             raise ValueError("定时任务执行前请先设置整理输出目录")
-        path = claimed["folder_path"]
+        path = self._validate_folder_path(claimed["folder_path"])
         scan_locator = None
         is_cloud = is_p115_virtual_path(path)
         if is_cloud:
@@ -136,24 +171,26 @@ class SchedulerService:
         """Create a new scheduled task."""
         if not self._validate_cron(task.cron_expression):
             raise ValueError("无效的 Cron 表达式")
-        task_id = str(uuid.uuid4())[:8]
+        safe_folder_path = self._validate_folder_path(task.folder_path)
+        task_id = uuid.uuid4().hex
         now = datetime.now()
         next_run = self._calculate_next_run(task.cron_expression) if task.enabled else None
 
         await self._repo.insert_task(
             task_id=task_id,
             name=task.name,
-            folder_path=task.folder_path,
+            folder_path=safe_folder_path,
             cron_expression=task.cron_expression,
             enabled=1 if task.enabled else 0,
             next_run=next_run.isoformat() if next_run else None,
             created_at=now.isoformat(),
         )
+        self._wake()
 
         return ScheduledTask(
             id=task_id,
             name=task.name,
-            folder_path=task.folder_path,
+            folder_path=safe_folder_path,
             cron_expression=task.cron_expression,
             enabled=task.enabled,
             next_run=next_run,
@@ -177,23 +214,32 @@ class SchedulerService:
         """Update a scheduled task."""
         if update.cron_expression is not None and not self._validate_cron(update.cron_expression):
             raise ValueError("无效的 Cron 表达式")
+        safe_folder_path = (
+            self._validate_folder_path(update.folder_path)
+            if update.folder_path is not None
+            else None
+        )
         while (task := await self.get_task(task_id)) is not None:
             cron = update.cron_expression if update.cron_expression is not None else task.cron_expression
             enabled = task.enabled if update.enabled is None else update.enabled
             timing_changed = (cron, enabled) != (task.cron_expression, task.enabled)
             next_run = self._calculate_next_run(cron) if timing_changed and enabled else None
             if await self._repo.update_task(
-                task_id=task_id, name=update.name, folder_path=update.folder_path,
+                task_id=task_id, name=update.name, folder_path=safe_folder_path,
                 cron_expression=cron, enabled=enabled, update_timing=timing_changed,
                 next_run=next_run.isoformat() if next_run else None,
                 previous_timing=(task.cron_expression, task.enabled),
             ):
+                self._wake()
                 return await self.get_task(task_id)
         return None
 
     async def delete_task(self, task_id: str) -> bool:
         """Delete a scheduled task."""
-        return await self._repo.delete_task(task_id)
+        deleted = await self._repo.delete_task(task_id)
+        if deleted:
+            self._wake()
+        return deleted
 
     async def toggle_task(self, task_id: str) -> ScheduledTask | None:
         """Toggle task enabled status."""

@@ -204,7 +204,9 @@ class FileService:
                 file_id=locator.file_id,
             )
             return [self._p115_entry_to_scanned_file(entry) for entry in entries]
-        return self.scan_folder(folder_path, locator=locator)
+        import asyncio
+
+        return await asyncio.to_thread(self.scan_folder, folder_path, locator=locator)
 
     @staticmethod
     def _p115_entry_to_scanned_file(entry: dict[str, Any]) -> ScannedFile:
@@ -555,7 +557,10 @@ class FileService:
         if provider_value == StorageProvider.P115.value:
             return await self._browse_provider_115_async(path, file_id, page, page_size)
 
-        return self.browse_directory(
+        import asyncio
+
+        return await asyncio.to_thread(
+            self.browse_directory,
             path=path,
             page=page,
             page_size=page_size,

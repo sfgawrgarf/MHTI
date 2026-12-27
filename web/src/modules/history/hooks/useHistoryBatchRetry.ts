@@ -96,6 +96,9 @@ export function useHistoryBatchRetry(options: {
         console.error(error)
       }
       done.value += 1
+    }
+
+    if (done.value > 0) {
       await options.reload()
     }
 

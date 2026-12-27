@@ -281,7 +281,7 @@ async def test_concurrent_disable_and_rename_preserve_schedule(audit_env, monkey
     from server.models.scheduler import ScheduledTaskCreate, ScheduledTaskUpdate
 
     service = SchedulerService(audit_env.db)
-    job = await service.create_task(ScheduledTaskCreate(name="old", folder_path="/in", cron_expression="0 0 * * *"))
+    job = await service.create_task(ScheduledTaskCreate(name="old", folder_path=str(audit_env.source.parent), cron_expression="0 0 * * *"))
     write = service._repo.update_task
     entered, proceed = asyncio.Event(), asyncio.Event()
 

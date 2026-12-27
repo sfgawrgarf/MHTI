@@ -571,9 +571,12 @@ class ScraperService:
                     relative = Path(nfo_path).relative_to(plan.content)
                     result.nfo_path = str(Path(plan.record['final_series']).parent / relative)
                 if direct:
+                    from server.application.file_recovery import _finish_move
                     await run_file_io(plan.cleanup)
                     for item in receipts:
                         if item["kind"] == "media":
+                            if await run_file_io(file_journal.owns_destination, item):
+                                await run_file_io(_finish_move, item)
                             await run_file_io(file_journal.finish_record, item)
                 completed = True
                 return folders
@@ -1101,13 +1104,14 @@ class ScraperService:
         # A confirmed local alias is stronger than a fuzzy title search and
         # lets repeat scrapes keep the user's prior TMDB decision.
         alias_match: MediaAliasMatch | None = None
-        try:
-            alias_match = await self.media_alias_service.lookup(
-                file_path=file_path,
-                parsed_title=parsed.series_name,
-            )
-        except Exception as exc:
-            logger.warning("读取媒体别名失败，继续常规匹配: %s", exc)
+        if self.media_alias_service is not None:
+            try:
+                alias_match = await self.media_alias_service.lookup(
+                    file_path=file_path,
+                    parsed_title=parsed.series_name,
+                )
+            except Exception as exc:
+                logger.warning("读取媒体别名失败，继续常规匹配: %s", exc)
         if alias_match is not None:
             result.selected_id = alias_match.tmdb_id
             if alias_match.season is not None:
@@ -1128,49 +1132,55 @@ class ScraperService:
             result.scrape_logs = scrape_logs
             return result
 
-        # Step 2: Search TMDB using API
+        # Step 2: Search TMDB using API (skipped when a confirmed local alias already resolved TMDB ID)
+        adult_results: list[TMDBSearchResult] = []
+        year_filter = {"first_air_date_year": parsed.year} if parsed.year else {}
         search_step = ScrapeLogStep(name="搜索 TMDB", logs=[])
-        search_step.logs.append(ScrapeLogEntry(message=f"搜索关键词: {parsed.series_name}"))
         scrape_logs.append(search_step)
-        await notify_log_update()
+        if alias_match is not None:
+            search_step.logs.append(
+                ScrapeLogEntry(message=f"命中本地确认别名，直接复用 TMDB ID: {alias_match.tmdb_id}")
+            )
+            await notify_log_update()
+        else:
+            search_step.logs.append(ScrapeLogEntry(message=f"搜索关键词: {parsed.series_name}"))
+            await notify_log_update()
 
-        try:
-            from server.domain.parsing.parsers.cleaner import strip_known_group_prefix
+            try:
+                from server.domain.parsing.parsers.cleaner import strip_known_group_prefix
 
-            year_filter = {"first_air_date_year": parsed.year} if parsed.year else {}
-            keywords = [parsed.series_name]
-            stripped = strip_known_group_prefix(parsed.series_name)
-            if stripped and stripped != parsed.series_name:
-                keywords.append(stripped)
-            adult_results: list[TMDBSearchResult] = []
-            for keyword in keywords:
-                if keyword != parsed.series_name:
-                    search_step.logs.append(ScrapeLogEntry(message=f"去除制作组前缀重试: {keyword}"))
-                search_response = await self.tmdb_service.search_series_by_api(keyword, **year_filter)
-                adult_results = [r for r in search_response.results if r.adult]
-                search_step.logs.append(ScrapeLogEntry(
-                    message=f"TMDB 返回 {len(search_response.results)} 条，其中成人内容 {len(adult_results)} 条"
-                ))
+                keywords = [parsed.series_name]
+                stripped = strip_known_group_prefix(parsed.series_name)
+                if stripped and stripped != parsed.series_name:
+                    keywords.append(stripped)
+                for keyword in keywords:
+                    if keyword != parsed.series_name:
+                        search_step.logs.append(ScrapeLogEntry(message=f"去除制作组前缀重试: {keyword}"))
+                    search_response = await self.tmdb_service.search_series_by_api(keyword, **year_filter)
+                    adult_results = [r for r in search_response.results if r.adult]
+                    search_step.logs.append(ScrapeLogEntry(
+                        message=f"TMDB 返回 {len(search_response.results)} 条，其中成人内容 {len(adult_results)} 条"
+                    ))
+                    await notify_log_update()
+                    if adult_results:
+                        break
+                result.search_results = adult_results
+            except httpx.TimeoutException:
+                search_step.logs.append(ScrapeLogEntry(message="TMDB 搜索超时", level=ScrapeLogLevel.ERROR))
+                search_step.completed = False
                 await notify_log_update()
-                if adult_results:
-                    break
-            result.search_results = adult_results
-        except httpx.TimeoutException:
-            search_step.logs.append(ScrapeLogEntry(message="TMDB 搜索超时", level=ScrapeLogLevel.ERROR))
-            search_step.completed = False
-            await notify_log_update()
-            result.status = ScrapeStatus.SEARCH_FAILED
-            result.message = "TMDB 搜索超时，请检查网络或 Cookie"
-            result.scrape_logs = scrape_logs
-            return result
-        except httpx.RequestError as e:
-            search_step.logs.append(ScrapeLogEntry(message=f"TMDB 搜索失败: {str(e)}", level=ScrapeLogLevel.ERROR))
-            search_step.completed = False
-            await notify_log_update()
-            result.status = ScrapeStatus.SEARCH_FAILED
-            result.message = f"TMDB 搜索失败: {str(e)}"
-            result.scrape_logs = scrape_logs
-            return result
+                result.status = ScrapeStatus.SEARCH_FAILED
+                result.message = "TMDB 搜索超时，请检查网络或代理设置"
+                result.scrape_logs = scrape_logs
+                return result
+            except httpx.RequestError as e:
+                search_step.logs.append(ScrapeLogEntry(message=f"TMDB 搜索失败: {str(e)}", level=ScrapeLogLevel.ERROR))
+                search_step.completed = False
+                await notify_log_update()
+                result.status = ScrapeStatus.SEARCH_FAILED
+                result.message = f"TMDB 搜索失败: {str(e)}"
+                result.scrape_logs = scrape_logs
+                return result
 
         # AI is advisory by default. It may expand a difficult title search,
         # but it may only auto-select a candidate when its confidence policy
@@ -1209,6 +1219,33 @@ class ScraperService:
                         candidates=candidates,
                     )
                     ai_requires_confirmation = ai_result.needs_confirmation
+                    if not ai_result.needs_confirmation:
+                        force_override = ai_config.usage_mode == AIUsageMode.FORCE_USE
+                        if (
+                            ai_result.episode is not None
+                            and ai_result.episode > 0
+                            and (parsed.episode is None or force_override)
+                        ):
+                            parsed.episode = ai_result.episode
+                            result.parsed_episode = ai_result.episode
+                            if ai_result.season is not None and ai_result.season >= 0:
+                                parsed.season = ai_result.season
+                                result.parsed_season = ai_result.season
+                            elif parsed.season is None:
+                                parsed.season = 1
+                                result.parsed_season = 1
+                            ai_step.logs.append(
+                                ScrapeLogEntry(
+                                    message=f"采纳 AI 识别季/集: S{(parsed.season or 1):02d}E{parsed.episode:02d}"
+                                )
+                            )
+                        elif (
+                            ai_result.season is not None
+                            and ai_result.season >= 0
+                            and (parsed.season is None or force_override)
+                        ):
+                            parsed.season = ai_result.season
+                            result.parsed_season = ai_result.season
                     if ai_result.selected_candidate_id is not None and not ai_result.needs_confirmation:
                         selected_id = str(ai_result.selected_candidate_id)
                         selected = next(
@@ -1221,13 +1258,20 @@ class ScraperService:
                                 ScrapeLogEntry(message=f"AI 高置信度选择 TMDB 候选: {selected.name}")
                             )
                     if not adult_results and ai_result.search_titles:
-                        for title in build_search_title_variants(ai_result.search_titles[0]):
-                            retry_response = await self.tmdb_service.search_series_by_api(title, **year_filter)
-                            adult_results = [
-                                item for item in retry_response.results if item.adult
-                            ]
+                        tried_variants: set[str] = set()
+                        for raw_title in ai_result.search_titles:
+                            for title in build_search_title_variants(raw_title):
+                                if title in tried_variants:
+                                    continue
+                                tried_variants.add(title)
+                                retry_response = await self.tmdb_service.search_series_by_api(title, **year_filter)
+                                adult_results = [
+                                    item for item in retry_response.results if item.adult
+                                ]
+                                if adult_results:
+                                    result.search_results = adult_results
+                                    break
                             if adult_results:
-                                result.search_results = adult_results
                                 break
                     ai_step.logs.append(
                         ScrapeLogEntry(message=ai_result.reason or "AI 已返回识别建议")
@@ -1654,6 +1698,60 @@ class ScraperService:
         detail_step.logs.append(ScrapeLogEntry(
             message=f"核验通过: S{request.season:02d}E{request.episode:02d} 存在于 TMDB"
         ))
+        await notify_log_update()
+
+        # Step 1.5: Emby 冲突检查
+        emby_step = ScrapeLogStep(name="Emby 冲突检查", logs=[])
+        scrape_logs.append(emby_step)
+        if request.skip_emby_check:
+            conflict_result = ConflictCheckResult(conflict_type=ConflictType.NO_CONFLICT)
+            emby_step.logs.append(ScrapeLogEntry(message="已按请求跳过 Emby 冲突检查"))
+        else:
+            try:
+                conflict_result = await self._check_emby_conflict(
+                    series_name=series.name,
+                    tmdb_id=request.tmdb_id,
+                    season=request.season,
+                    episode=request.episode,
+                )
+            except Exception as e:
+                logger.warning(f"Emby 冲突检查异常: {e}")
+                conflict_result = ConflictCheckResult(
+                    conflict_type=ConflictType.CHECK_FAILED,
+                    message="Emby 检查失败，请确认连接后重试",
+                )
+
+        if conflict_result.conflict_type == ConflictType.CHECK_FAILED:
+            emby_step.logs.append(ScrapeLogEntry(
+                message=conflict_result.message or "Emby 检查失败",
+                level=ScrapeLogLevel.WARNING,
+            ))
+            emby_step.completed = False
+            await notify_log_update()
+            result.status = ScrapeStatus.EMBY_CONFLICT
+            result.message = conflict_result.message or "Emby 检查失败，请重试或明确选择强制继续"
+            result.emby_conflict = conflict_result
+            result.scrape_logs = scrape_logs
+            return result
+        if conflict_result.conflict_type == ConflictType.EPISODE_EXISTS:
+            emby_step.logs.append(ScrapeLogEntry(
+                message=conflict_result.message or "Emby 中已存在该集",
+                level=ScrapeLogLevel.WARNING,
+            ))
+            emby_step.completed = False
+            await notify_log_update()
+            result.status = ScrapeStatus.EMBY_CONFLICT
+            result.message = conflict_result.message
+            result.emby_conflict = conflict_result
+            result.scrape_logs = scrape_logs
+            return result
+        elif conflict_result.conflict_type == ConflictType.SERIES_EXISTS:
+            emby_step.logs.append(ScrapeLogEntry(
+                message=conflict_result.message or "Emby 中已存在该剧集",
+                level=ScrapeLogLevel.SUCCESS,
+            ))
+        else:
+            emby_step.logs.append(ScrapeLogEntry(message="无冲突"))
         await notify_log_update()
 
         # Step 2: 生成 NFO

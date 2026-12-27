@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from weakref import WeakKeyDictionary
@@ -9,6 +10,23 @@ from weakref import WeakKeyDictionary
 from server.application.file_io import run_file_io
 
 _states = WeakKeyDictionary()
+_COLLISION_COUNTER_RE = re.compile(r" \(\d+\)$")
+
+
+def _path_occupies_entry(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _resolve_rename_collision(initial_path: Path, reserved_paths: set[Path]) -> Path:
+    base_stem = _COLLISION_COUNTER_RE.sub("", initial_path.stem)
+    suffix = initial_path.suffix
+    parent = initial_path.parent
+    counter = 1
+    candidate = initial_path
+    while candidate in reserved_paths or _path_occupies_entry(candidate):
+        candidate = parent / f"{base_stem} ({counter}){suffix}"
+        counter += 1
+    return candidate
 
 
 def _loop_state():
@@ -72,13 +90,14 @@ async def reserve_destination(rename_service, request, *, metadata_dir=None, **o
             if path in state['paths']:
                 if request.conflict_action != 'rename':
                     raise FileExistsError(str(path))
-                original = path
-                counter = 1
-                while path in state['paths'] or path.exists() or path.is_symlink():
-                    path = original.with_name(f'{original.stem} ({counter}){original.suffix}')
-                    counter += 1
+                path = await run_file_io(
+                    _resolve_rename_collision,
+                    path,
+                    set(state['paths']),
+                )
             same_entry = await run_file_io(_is_same_source_destination, path, Path(request.source_path))
-            if (path.exists() or path.is_symlink()) and not same_entry and request.conflict_action != 'overwrite':
+            occupied = await run_file_io(_path_occupies_entry, path)
+            if occupied and not same_entry and request.conflict_action != 'overwrite':
                 raise FileExistsError(str(path))
             state['paths'].add(path)
             key = str((Path(metadata_dir) / path.parent.parent.name) if metadata_dir else path.parent.parent)

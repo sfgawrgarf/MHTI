@@ -7,7 +7,7 @@ import json
 
 import aiosqlite
 
-from server.infrastructure.repositories.base import BaseRepository
+from server.infrastructure.repositories.base import BaseRepository, escape_like
 from server.infrastructure.manual_outcomes import CURRENT_HISTORY_PREDICATE, ensure_manual_outcomes_schema
 from server.models.manual_job import ManualJobCreate, ManualJobStatus
 
@@ -42,6 +42,20 @@ _MANUAL_JOBS_DDL = """
     )
 """
 
+_MANUAL_JOB_MIGRATION_COLUMNS = (
+    ("schedule_key", "TEXT"),
+    ("dispatched_count", "INTEGER"),
+    ("config_reuse_key", "TEXT"),
+    ("selected_files", "TEXT"),
+    ("metadata_dir", "TEXT DEFAULT ''"),
+    ("source", "TEXT DEFAULT 'manual'"),
+    ("advanced_settings", "TEXT"),
+    ("scan_locator", "TEXT"),
+    ("target_locator", "TEXT"),
+    ("metadata_locator", "TEXT"),
+    ("allow_local_output", "INTEGER DEFAULT 0"),
+)
+
 
 class ManualJobRepository(BaseRepository):
     """手动任务表访问。"""
@@ -52,50 +66,25 @@ class ManualJobRepository(BaseRepository):
 
     async def ensure_schema(self) -> None:
         """兼容旧数据库：补齐缺失列（幂等）。"""
+        if self._is_schema_validated():
+            return
         async with self._connect() as db:
             await ensure_manual_outcomes_schema(db)
             async with db.execute("PRAGMA table_info(manual_jobs)") as cursor:
                 columns = {row[1] for row in await cursor.fetchall()}
-            if "schedule_key" not in columns:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN schedule_key TEXT")
-            if "dispatched_count" not in columns:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN dispatched_count INTEGER")
-            for column in ("config_reuse_key", "selected_files"):
-                if column not in columns:
-                    await db.execute(f"ALTER TABLE manual_jobs ADD COLUMN {column} TEXT")
+            if not columns:
+                return
+            for col_name, col_type in _MANUAL_JOB_MIGRATION_COLUMNS:
+                if col_name not in columns:
+                    await db.execute(
+                        f"ALTER TABLE manual_jobs ADD COLUMN {col_name} {col_type}"
+                    )
             await db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_jobs_schedule_key "
                 "ON manual_jobs(schedule_key)"
             )
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN metadata_dir TEXT DEFAULT ''")
-            except Exception:
-                pass  # 列已存在
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN source TEXT DEFAULT 'manual'")
-            except Exception:
-                pass  # 列已存在
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN advanced_settings TEXT")
-            except Exception:
-                pass  # 列已存在
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN scan_locator TEXT")
-            except Exception:
-                pass  # 列已存在
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN target_locator TEXT")
-            except Exception:
-                pass  # 列已存在
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN metadata_locator TEXT")
-            except Exception:
-                pass  # 列已存在
-            try:
-                await db.execute("ALTER TABLE manual_jobs ADD COLUMN allow_local_output INTEGER DEFAULT 0")
-            except Exception:
-                pass  # 列已存在
             await db.commit()
+        self._mark_schema_validated()
 
     async def insert_job(
         self,
@@ -158,8 +147,11 @@ class ManualJobRepository(BaseRepository):
         params = []
 
         if search:
-            conditions.append("(scan_path LIKE ? OR target_folder LIKE ?)")
-            params.extend([f"%{search}%", f"%{search}%"])
+            escaped = f"%{escape_like(search)}%"
+            conditions.append(
+                "(scan_path LIKE ? ESCAPE '\\' OR target_folder LIKE ? ESCAPE '\\')"
+            )
+            params.extend([escaped, escaped])
 
         if status:
             conditions.append("status = ?")

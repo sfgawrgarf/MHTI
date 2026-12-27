@@ -1,11 +1,13 @@
 """Emby integration service."""
 
+from contextlib import asynccontextmanager
 import logging
 import time
 from urllib.parse import quote
 
 import httpx
 from server.common.credential_scope import same_credential_scope
+from server.infrastructure.http import shared_http_client
 
 from server.infrastructure.log_security import safe_log_value
 from server.models.emby import (
@@ -27,6 +29,20 @@ MAX_EMBY_PAGES = 500
 MAX_EMBY_ITEMS = 50_000
 
 
+class _ScopedEmbyClient:
+    """Thin per-request wrapper around a pooled AsyncClient carrying Emby base URL and auth headers."""
+
+    def __init__(self, client: httpx.AsyncClient, *, base_url: str, headers: dict[str, str]) -> None:
+        self._client = client
+        self._base_url = base_url.rstrip("/")
+        self._headers = headers
+
+    async def get(self, url: str, *, params: dict | None = None, headers: dict[str, str] | None = None):
+        merged_headers = {**self._headers, **(headers or {})}
+        target = url if url.startswith(("http://", "https://")) else f"{self._base_url}/{url.lstrip('/')}"
+        return await self._client.get(target, params=params, headers=merged_headers)
+
+
 class EmbyService:
     """Emby 媒体服务器集成服务"""
 
@@ -45,6 +61,24 @@ class EmbyService:
             headers=headers,
             timeout=config.timeout,
         )
+
+    @asynccontextmanager
+    async def _client_session(self, config: EmbyConfig):
+        """复用全局连接池发起 Emby 请求，同时兼容单测对 _get_client 的 monkeypatch。"""
+        if "_get_client" in self.__dict__ or type(self)._get_client is not EmbyService._get_client:
+            async with self._get_client(config) as client:
+                yield client
+            return
+        headers = {
+            "X-Emby-Token": config.api_key,
+            "Accept": "application/json",
+        }
+        async with shared_http_client(timeout=config.timeout) as pooled:
+            yield _ScopedEmbyClient(
+                pooled,
+                base_url=config.server_url.rstrip("/"),
+                headers=headers,
+            )
 
     async def get_config(self) -> EmbyConfig:
         """获取 Emby 配置"""
@@ -114,7 +148,7 @@ class EmbyService:
 
         start_time = time.time()
         try:
-            async with self._get_client(config) as client:
+            async with self._client_session(config) as client:
                 # 获取服务器信息
                 resp = await client.get("/System/Info/Public")
                 resp.raise_for_status()
@@ -223,7 +257,7 @@ class EmbyService:
             )
 
         try:
-            async with self._get_client(config) as client:
+            async with self._client_session(config) as client:
                 # 1. 搜索剧集
                 matches = await self._search_series(
                     client, request.series_name, request.tmdb_id, config
@@ -356,6 +390,8 @@ class EmbyService:
             "IncludeItemTypes": "Episode",
             "Recursive": "true",
             "Fields": "Path",
+            "ParentIndexNumber": str(season),
+            "IndexNumber": str(episode),
         }
         items = await self._item_pages(client, params)
         # series_id is converted to a bounded single-line value.

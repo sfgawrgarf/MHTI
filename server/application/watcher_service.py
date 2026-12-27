@@ -352,6 +352,7 @@ class P115EventStrategy(WatchStrategy):
         self._last_update_time: int = 0  # 已处理的最大 update_time（去重）
         self._boundary_events: set[str] = set()
         self._client: Any = None
+        self._credentials: tuple[str, str] | None = None
         self.detected_meta: dict[str, dict] = {}
         # 监控目录及其所有子目录的 id 集合（用于 parent_id 匹配）
         self._watched_dir_ids: set[str] = set()
@@ -689,7 +690,7 @@ class WatcherService:
                 }
             )
 
-            folder_id = str(uuid.uuid4())[:8]
+            folder_id = uuid.uuid4().hex
             now = datetime.now()
 
             await self._repo.insert_folder(folder_id, folder, now.isoformat())

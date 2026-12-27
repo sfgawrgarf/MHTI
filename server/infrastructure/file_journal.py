@@ -226,6 +226,8 @@ def completed(record: dict | None) -> None:
 
 
 def read_records(job_id: str | None = None) -> list[dict]:
+    import logging
+
     records = []
     for path in root().glob('*.json'):
         if path.is_symlink():
@@ -234,12 +236,24 @@ def read_records(job_id: str | None = None) -> list[dict]:
             contents = path.read_text(encoding='utf-8')
         except FileNotFoundError:
             continue  # Another worker completed cleanup after enumeration.
-        record = json.loads(contents)
-        if path.stem != record.get('id'):
+        try:
+            record = json.loads(contents)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if job_id is None:
+                raise
+            logging.getLogger(__name__).warning(
+                "跳过损坏的文件操作凭据 %s（不影响任务 %s 恢复）",
+                path.name,
+                job_id,
+            )
+            continue
+        if not isinstance(record, dict) or path.stem != record.get('id'):
+            if job_id is not None and isinstance(record, dict) and record.get('owner') != job_id:
+                continue
             raise RecoveryConflict('恢复记录身份不一致')
         if job_id is None or record.get('owner') == job_id:
             records.append(record)
-    return sorted(records, key=lambda item: item['created'])
+    return sorted(records, key=lambda item: item.get('created', 0))
 
 
 def forget(record: dict) -> None:

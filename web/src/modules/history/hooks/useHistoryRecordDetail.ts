@@ -74,10 +74,11 @@ export function useHistoryRecordDetail() {
    * WebSocket 消息处理器 - 实时更新页面全部数据
    */
   const handleWSMessage = (msg: WSMessage) => {
-    // 只处理当前记录的消息
-    if (msg.job_id !== recordId.value) return
-
     const { type, payload } = msg
+    const targetRecordId =
+      msg.job_id ?? (payload && typeof payload === 'object' ? (payload as { id?: string }).id : undefined)
+    // 只处理当前记录的消息（history_updated 仅在 payload.id 中携带记录 ID）
+    if (targetRecordId !== recordId.value) return
 
     switch (type) {
       case 'history_detail_update':
@@ -101,12 +102,13 @@ export function useHistoryRecordDetail() {
         break
 
       case 'history_updated':
-        // 历史记录更新（兼容旧消息类型）
-        if (payload.id === recordId.value && record.value) {
-          if (payload.status !== undefined) record.value.status = payload.status
-          if (payload.title !== undefined) record.value.title = payload.title
-          if (payload.season_number !== undefined) record.value.season_number = payload.season_number
-          if (payload.episode_number !== undefined) record.value.episode_number = payload.episode_number
+        // 历史记录更新（支持全字段增量合并）
+        if (payload?.id === recordId.value && record.value) {
+          const updates =
+            payload.updates && typeof payload.updates === 'object'
+              ? (payload.updates as Record<string, unknown>)
+              : (payload as Record<string, unknown>)
+          mergePayload(updates)
         }
         break
     }

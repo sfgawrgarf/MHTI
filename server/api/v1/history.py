@@ -239,20 +239,23 @@ async def retry_no_match_with_ai(
             detail="all_pending 与 record_ids 不能同时使用",
         )
     if request.all_pending:
-        candidate_ids = (await _list_all_pending_record_ids(history_service))[: request.limit]
+        candidate_ids = await _list_all_pending_record_ids(history_service)
     elif request.record_ids:
         candidate_ids = request.record_ids[: request.limit]
     else:
         records, _ = await history_service.list_records(
             limit=request.limit,
             status=TaskStatus.PENDING_ACTION,
+            conflict_type=HistoryConflictType.NO_MATCH,
         )
         candidate_ids = [record.id for record in records]
 
-    jobs = ScrapeJobService()
+    jobs = ScrapeJobService(db_path=getattr(history_service, "db_path", None))
     queued: list[str] = []
     skipped: list[dict[str, str]] = []
     for record_id in candidate_ids:
+        if len(queued) >= request.limit:
+            break
         record = await history_service.get_record(record_id)
         if record is None:
             skipped.append({"id": record_id, "reason": "记录不存在"})

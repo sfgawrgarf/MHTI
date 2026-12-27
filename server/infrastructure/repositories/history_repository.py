@@ -7,9 +7,17 @@ from datetime import datetime, timedelta
 
 import aiosqlite
 
-from server.infrastructure.repositories.base import BaseRepository
+from server.infrastructure.repositories.base import BaseRepository, escape_like
 from server.infrastructure.manual_outcomes import archive_manual_outcomes
 from server.models.history import HistoryConflictType, HistoryRecordCreate, TaskStatus
+
+_LIST_RECORD_COLUMNS = (
+    "id, display_id, task_name, folder_path, executed_at, status, source, "
+    "total_files, success_count, failed_count, duration_seconds, started_at, "
+    "error_message, manual_job_id, scrape_job_id, title, tmdb_id, "
+    "season_number, episode_number, timeout_step, timeout_seconds"
+)
+_SQLITE_IN_BATCH_SIZE = 900
 
 _HISTORY_RECORDS_DDL = """
     CREATE TABLE IF NOT EXISTS history_records (
@@ -117,15 +125,23 @@ class HistoryRepository(BaseRepository):
 
     async def ensure_schema(self) -> None:
         """兼容旧数据库：补齐缺失列（幂等）。"""
+        if self._is_schema_validated():
+            return
         async with self._connect() as db:
+            async with db.execute("PRAGMA table_info(history_records)") as cursor:
+                columns = {row[1] for row in await cursor.fetchall()}
+            if not columns:
+                return
+            altered = False
             for col_name, col_type in _MIGRATION_COLUMNS:
-                try:
+                if col_name not in columns:
                     await db.execute(
                         f"ALTER TABLE history_records ADD COLUMN {col_name} {col_type}"
                     )
-                except Exception:
-                    pass  # 列已存在
-            await db.commit()
+                    altered = True
+            if altered:
+                await db.commit()
+        self._mark_schema_validated()
 
     async def insert_record(
         self,
@@ -189,10 +205,12 @@ class HistoryRepository(BaseRepository):
         manual_job_id: int | None = None,
         search: str | None = None,
         status: TaskStatus | None = None,
+        conflict_type: HistoryConflictType | None = None,
     ) -> tuple[list[aiosqlite.Row], int]:
         """分页列出记录。
 
         优化策略：
+        - 仅投影列表所需的标量字段，跳过大字段 scrape_logs / conflict_data / plot
         - 第一页使用快速模式，避免 COUNT 查询
         - 后续页面使用 COUNT 查询确保分页正确
         """
@@ -202,13 +220,18 @@ class HistoryRepository(BaseRepository):
             conditions.append("manual_job_id = ?")
             params.append(manual_job_id)
         if search:
-            # 搜索 title, folder_path, task_name
-            conditions.append("(title LIKE ? OR folder_path LIKE ? OR task_name LIKE ?)")
-            search_pattern = f"%{search}%"
+            # 搜索 title, folder_path, task_name（转义 LIKE 通配符）
+            conditions.append(
+                "(title LIKE ? ESCAPE '\\' OR folder_path LIKE ? ESCAPE '\\' OR task_name LIKE ? ESCAPE '\\')"
+            )
+            search_pattern = f"%{escape_like(search)}%"
             params.extend([search_pattern, search_pattern, search_pattern])
         if status is not None:
             conditions.append("status = ?")
             params.append(status.value)
+        if conflict_type is not None:
+            conditions.append("conflict_type = ?")
+            params.append(conflict_type.value)
 
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
@@ -221,8 +244,8 @@ class HistoryRepository(BaseRepository):
                 # 快速模式：第一页且无筛选时，假设 total 足够大
                 # 多查一条判断是否有更多数据
                 cursor = await db.execute(
-                    """
-                    SELECT * FROM history_records
+                    f"""
+                    SELECT {_LIST_RECORD_COLUMNS} FROM history_records
                     ORDER BY executed_at DESC
                     LIMIT ? OFFSET ?
                     """,
@@ -255,7 +278,7 @@ class HistoryRepository(BaseRepository):
                 # Get records
                 cursor = await db.execute(
                     f"""
-                    SELECT * FROM history_records {where_clause}
+                    SELECT {_LIST_RECORD_COLUMNS} FROM history_records {where_clause}
                     ORDER BY executed_at DESC
                     LIMIT ? OFFSET ?
                     """,
@@ -275,13 +298,141 @@ class HistoryRepository(BaseRepository):
         if not fingerprints:
             return set()
 
-        placeholders = ",".join("?" * len(fingerprints))
-        rows = await self._fetch_all(
-            f"""SELECT DISTINCT file_fingerprint FROM history_records
-                WHERE file_fingerprint IN ({placeholders}) AND status = ?""",
-            (*fingerprints, TaskStatus.SUCCESS.value),
-        )
-        return {row[0] for row in rows if row[0]}
+        unique_fps = list(dict.fromkeys(fingerprints))
+        found: set[str] = set()
+        async with self._connect() as db:
+            for start in range(0, len(unique_fps), _SQLITE_IN_BATCH_SIZE):
+                batch = unique_fps[start : start + _SQLITE_IN_BATCH_SIZE]
+                placeholders = ",".join("?" * len(batch))
+                cursor = await db.execute(
+                    f"""SELECT DISTINCT file_fingerprint FROM history_records
+                        WHERE file_fingerprint IN ({placeholders}) AND status = ?""",
+                    (*batch, TaskStatus.SUCCESS.value),
+                )
+                rows = await cursor.fetchall()
+                found.update(row[0] for row in rows if row[0])
+        return found
+
+    async def get_scraped_remote_sources(
+        self, paths: list[str], file_ids: list[str]
+    ) -> tuple[set[str], set[str]]:
+        """Query successfully scraped 115 remote sources by path or file_id."""
+        matched_paths: set[str] = set()
+        matched_file_ids: set[str] = set()
+        unique_paths = list(dict.fromkeys(p for p in paths if p))
+        unique_ids = list(dict.fromkeys(fid for fid in file_ids if fid))
+        if not unique_paths and not unique_ids:
+            return matched_paths, matched_file_ids
+
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('scrape_jobs', 'scraped_files')"
+            )
+            tables = {row[0] for row in await cursor.fetchall()}
+
+            if unique_ids and "scrape_jobs" in tables:
+                for start in range(0, len(unique_ids), _SQLITE_IN_BATCH_SIZE):
+                    batch = unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
+                    placeholders = ",".join("?" * len(batch))
+                    cursor = await db.execute(
+                        f"""
+                        SELECT DISTINCT json_extract(j.file_locator, '$.file_id')
+                        FROM history_records h
+                        JOIN scrape_jobs j ON j.id = h.scrape_job_id
+                        WHERE h.status = ?
+                          AND json_valid(j.file_locator)
+                          AND json_extract(j.file_locator, '$.file_id') IN ({placeholders})
+                        """,
+                        (TaskStatus.SUCCESS.value, *batch),
+                    )
+                    rows = await cursor.fetchall()
+                    matched_file_ids.update(str(row[0]) for row in rows if row[0])
+
+            if unique_paths:
+                if "scraped_files" in tables:
+                    for start in range(0, len(unique_paths), _SQLITE_IN_BATCH_SIZE):
+                        batch = unique_paths[start : start + _SQLITE_IN_BATCH_SIZE]
+                        placeholders = ",".join("?" * len(batch))
+                        if "scrape_jobs" in tables:
+                            cursor = await db.execute(
+                                f"""
+                                SELECT DISTINCT sf.source_path
+                                FROM scraped_files sf
+                                JOIN history_records h ON h.id = sf.history_record_id
+                                LEFT JOIN scrape_jobs j ON j.id = h.scrape_job_id
+                                WHERE h.status = ?
+                                  AND sf.source_path IN ({placeholders})
+                                  AND (j.file_locator IS NULL OR NOT json_valid(j.file_locator)
+                                       OR json_extract(j.file_locator, '$.file_id') IS NULL)
+                                """,
+                                (TaskStatus.SUCCESS.value, *batch),
+                            )
+                        else:
+                            cursor = await db.execute(
+                                f"""
+                                SELECT DISTINCT sf.source_path
+                                FROM scraped_files sf
+                                JOIN history_records h ON h.id = sf.history_record_id
+                                WHERE h.status = ?
+                                  AND sf.source_path IN ({placeholders})
+                                """,
+                                (TaskStatus.SUCCESS.value, *batch),
+                            )
+                        rows = await cursor.fetchall()
+                        matched_paths.update(str(row[0]) for row in rows if row[0])
+
+                for start in range(0, len(unique_paths), _SQLITE_IN_BATCH_SIZE):
+                    batch = unique_paths[start : start + _SQLITE_IN_BATCH_SIZE]
+                    placeholders = ",".join("?" * len(batch))
+                    if "scrape_jobs" in tables:
+                        cursor = await db.execute(
+                            f"""
+                            SELECT DISTINCT
+                                CASE
+                                    WHEN instr(h.folder_path, ' => ') > 0
+                                        THEN substr(h.folder_path, 1, instr(h.folder_path, ' => ') - 1)
+                                    ELSE h.folder_path
+                                END AS src_path
+                            FROM history_records h
+                            LEFT JOIN scrape_jobs j ON j.id = h.scrape_job_id
+                            WHERE h.status = ?
+                              AND (j.file_locator IS NULL OR NOT json_valid(j.file_locator)
+                                   OR json_extract(j.file_locator, '$.file_id') IS NULL)
+                              AND (
+                                  CASE
+                                      WHEN instr(h.folder_path, ' => ') > 0
+                                          THEN substr(h.folder_path, 1, instr(h.folder_path, ' => ') - 1)
+                                      ELSE h.folder_path
+                                  END
+                              ) IN ({placeholders})
+                            """,
+                            (TaskStatus.SUCCESS.value, *batch),
+                        )
+                    else:
+                        cursor = await db.execute(
+                            f"""
+                            SELECT DISTINCT
+                                CASE
+                                    WHEN instr(h.folder_path, ' => ') > 0
+                                        THEN substr(h.folder_path, 1, instr(h.folder_path, ' => ') - 1)
+                                    ELSE h.folder_path
+                                END AS src_path
+                            FROM history_records h
+                            WHERE h.status = ?
+                              AND (
+                                  CASE
+                                      WHEN instr(h.folder_path, ' => ') > 0
+                                          THEN substr(h.folder_path, 1, instr(h.folder_path, ' => ') - 1)
+                                      ELSE h.folder_path
+                                  END
+                              ) IN ({placeholders})
+                            """,
+                            (TaskStatus.SUCCESS.value, *batch),
+                        )
+                    rows = await cursor.fetchall()
+                    matched_paths.update(str(row[0]) for row in rows if row[0])
+
+        return matched_paths, matched_file_ids
 
     async def delete_record(self, record_id: str, *, snapshot: dict | None = None) -> bool:
         """标记历史记录为 deleted，保留审计记录和关联任务。"""

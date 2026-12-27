@@ -7,7 +7,10 @@ from typing import Any
 import httpx
 
 from server.domain.system.config_service import ConfigService
+from server.infrastructure.http import shared_http_client
 from server.models.ai import AIConfig, AICandidate, AIRecognitionResult
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 AI_CONFIG_KEY = "ai_recognition_config"
@@ -103,8 +106,19 @@ class AIProviderService:
                 {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
             ],
         }
+        proxy_url: str | None = None
+        get_proxy_config = getattr(self.config_service, "get_proxy_config", None)
+        if callable(get_proxy_config):
+            proxy_config = await get_proxy_config()
+            if proxy_config is not None:
+                proxy_url = proxy_config.get_url()
         try:
-            async with httpx.AsyncClient(timeout=config.timeout_seconds) as client:
+            client_ctx = (
+                shared_http_client(proxy=proxy_url, timeout=config.timeout_seconds)
+                if httpx.AsyncClient is _REAL_ASYNC_CLIENT
+                else httpx.AsyncClient(proxy=proxy_url, timeout=config.timeout_seconds)
+            )
+            async with client_ctx as client:
                 response = await client.post(
                     config.base_url.rstrip("/") + "/chat/completions",
                     headers={"Authorization": "Bearer " + config.api_key},

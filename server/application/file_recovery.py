@@ -296,9 +296,20 @@ def reconcile_direct(records):
 
 
 async def reconcile_file_operations(service, job_id=None):
+    import time
+
     records = await run_file_io(journal.read_records, job_id)
+    now_ns = time.time_ns()
+    stale_cloud_copy_ttl_ns = 7 * 86400 * 1_000_000_000
     grouped = {}
     for record in records:
+        if record['kind'] == 'cloud_copy_pending':
+            created = record.get('created')
+            if job_id is None and isinstance(created, (int, float)):
+                created_ns = int(created) if created > 1e12 else int(created * 1_000_000_000)
+                if now_ns - created_ns > stale_cloud_copy_ttl_ns:
+                    await run_file_io(journal.forget, record)
+            continue
         if record['kind'] == 'cloud_move':
             from server.application.scraping.p115_storage_provider import P115StorageProvider
             from server.domain.system.config_service import ConfigService
@@ -330,7 +341,7 @@ async def reconcile_file_operations(service, job_id=None):
                         )
         elif not record.get('owner') and record.get('cloud_published'):
             await run_file_io(reconcile_direct, [record])
-        elif record.get('owner') and record['kind'] != 'cloud_copy_pending':
+        elif record.get('owner'):
             grouped.setdefault(record['owner'], []).append(record)
     for owner, items in grouped.items():
         if owner.startswith("direct-"):

@@ -55,6 +55,8 @@ class ScrapeJobRepository(BaseRepository):
 
     async def ensure_schema(self) -> None:
         """兼容旧数据库：补齐缺失列（幂等）。"""
+        if self._is_schema_validated():
+            return
         async with self._connect() as db:
             async with db.execute("PRAGMA table_info(scrape_jobs)") as cursor:
                 columns = {row[1] for row in await cursor.fetchall()}
@@ -82,11 +84,13 @@ class ScrapeJobRepository(BaseRepository):
                 "cleanup_completed_at": "TEXT",
                 "cleanup_error": "TEXT",
             }
+            altered = False
             for name, column_type in missing.items():
                 if name not in columns:
                     await db.execute(
                         f"ALTER TABLE scrape_jobs ADD COLUMN {name} {column_type}"
                     )
+                    altered = True
             if "output_committed_at" not in columns:
                 # Legacy correction completion atomically replaced the old row.
                 # That durable link also proves commitment if cleanup later
@@ -101,7 +105,10 @@ class ScrapeJobRepository(BaseRepository):
                         ))
                     )
                 """)
-            await db.commit()
+                altered = True
+            if altered:
+                await db.commit()
+        self._mark_schema_validated()
 
     async def record_cleanup_result(self, job_id: str, error: str | None) -> None:
         async with self._connect() as db:
@@ -191,6 +198,72 @@ class ScrapeJobRepository(BaseRepository):
                 (source_fingerprint,),
             )
             return [(row[0], row[1]) for row in await cursor.fetchall() if row[0] and row[1]]
+
+    async def list_completed_remote_targets(
+        self, file_path: str, remote_id: str | None = None
+    ) -> list[str]:
+        """Return recorded output paths for already-completed 115/remote sources."""
+        targets: list[str] = []
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('history_records', 'scraped_files')"
+            )
+            tables = {row[0] for row in await cursor.fetchall()}
+            if "history_records" not in tables:
+                return []
+
+            if "scraped_files" in tables:
+                cursor = await db.execute(
+                    """
+                    SELECT DISTINCT sf.target_path
+                    FROM scraped_files sf
+                    JOIN history_records h ON h.id = sf.history_record_id
+                    LEFT JOIN scrape_jobs j ON j.id = h.scrape_job_id
+                    WHERE h.status = 'success'
+                      AND sf.target_path IS NOT NULL
+                      AND sf.target_path != ''
+                      AND (
+                          (? IS NOT NULL AND json_valid(j.file_locator)
+                           AND json_extract(j.file_locator, '$.file_id') = ?)
+                          OR (
+                              sf.source_path = ?
+                              AND (? IS NULL OR j.file_locator IS NULL OR NOT json_valid(j.file_locator)
+                                   OR COALESCE(json_extract(j.file_locator, '$.file_id'), ?) = ?)
+                          )
+                      )
+                    """,
+                    (remote_id, remote_id, file_path, remote_id, remote_id, remote_id),
+                )
+                targets.extend(str(row[0]) for row in await cursor.fetchall() if row[0])
+
+            if not targets:
+                cursor = await db.execute(
+                    """
+                    SELECT DISTINCT h.folder_path
+                    FROM history_records h
+                    LEFT JOIN scrape_jobs j ON j.id = h.scrape_job_id
+                    WHERE h.status = 'success'
+                      AND (
+                          (? IS NOT NULL AND json_valid(j.file_locator)
+                           AND json_extract(j.file_locator, '$.file_id') = ?)
+                          OR (
+                              (h.folder_path = ? OR instr(h.folder_path, ? || ' => ') = 1)
+                              AND (? IS NULL OR j.file_locator IS NULL OR NOT json_valid(j.file_locator)
+                                   OR COALESCE(json_extract(j.file_locator, '$.file_id'), ?) = ?)
+                          )
+                      )
+                    """,
+                    (remote_id, remote_id, file_path, file_path, remote_id, remote_id, remote_id),
+                )
+                for row in await cursor.fetchall():
+                    folder_path = str(row[0] or "")
+                    if " => " in folder_path:
+                        _, dest = folder_path.split(" => ", 1)
+                        if dest.strip():
+                            targets.append(dest.strip())
+                    elif folder_path:
+                        targets.append(folder_path)
+        return targets
 
     async def has_skipped_history(
         self, file_path: str, file_fingerprint: str | None, remote_id: str | None = None

@@ -262,10 +262,10 @@ class OutputWriter:
         facade = self._facade
 
         if dest_path_override is not None:
-            dest_path = validate_output_entry(Path(dest_path_override))
+            dest_path = await run_file_io(validate_output_entry, Path(dest_path_override))
             season_folder = dest_path.parent
             series_folder = season_folder.parent
-            season_folder.mkdir(parents=True, exist_ok=True)
+            await run_file_io(season_folder.mkdir, parents=True, exist_ok=True)
         else:
             # 通过预览得到剧集/季文件夹结构（不实际移动文件）
             # This preview does not move a video, but RenameService still requires
@@ -306,38 +306,47 @@ class OutputWriter:
         if nfo_config["nfo_enabled"]:
             episode_fields = nfo_config.get("episode") or {}
             if episode_fields.get("enabled", True):
-                nfo_path = validate_media_path(
-                    str(metadata_season_folder / f"{dest_path.stem}.nfo")
+                nfo_path = await run_file_io(
+                    validate_media_path,
+                    str(metadata_season_folder / f"{dest_path.stem}.nfo"),
                 )
-                nfo_path.write_text(nfo_content, encoding="utf-8")
+                await run_file_io(nfo_path.write_text, nfo_content, encoding="utf-8")
                 nfo_path_str = str(nfo_path)
                 move_step.logs.append(ScrapeLogEntry(message=f"NFO 文件已写入: {nfo_path}"))
 
             if (nfo_config.get("tvshow") or {}).get("enabled", True):
-                tvshow_nfo_path = validate_media_path(
-                    str(metadata_series_folder / "tvshow.nfo")
+                tvshow_nfo_path = await run_file_io(
+                    validate_media_path,
+                    str(metadata_series_folder / "tvshow.nfo"),
                 )
-                if not tvshow_nfo_path.exists():
-                    metadata_series_folder.mkdir(parents=True, exist_ok=True)
+                if not await run_file_io(tvshow_nfo_path.exists):
+                    await run_file_io(
+                        metadata_series_folder.mkdir, parents=True, exist_ok=True
+                    )
                     tvshow_nfo_data = facade.nfo_service.tvshow_from_tmdb(series)
                     tvshow_nfo_content = facade.nfo_service.generate_tvshow_nfo(
                         tvshow_nfo_data,
                         fields=nfo_config.get("tvshow"),
                     )
-                    tvshow_nfo_path.write_text(tvshow_nfo_content, encoding="utf-8")
+                    await run_file_io(
+                        tvshow_nfo_path.write_text, tvshow_nfo_content, encoding="utf-8"
+                    )
                     move_step.logs.append(ScrapeLogEntry(message="tvshow.nfo 已生成"))
 
             if (nfo_config.get("season") or {}).get("enabled", True):
-                season_nfo_path = validate_media_path(
-                    str(metadata_season_folder / "season.nfo")
+                season_nfo_path = await run_file_io(
+                    validate_media_path,
+                    str(metadata_season_folder / "season.nfo"),
                 )
-                if not season_nfo_path.exists():
+                if not await run_file_io(season_nfo_path.exists):
                     season_nfo_data = facade._get_season_nfo_data(series, season)
                     season_nfo_content = facade.nfo_service.generate_season_nfo(
                         season_nfo_data,
                         fields=nfo_config.get("season"),
                     )
-                    season_nfo_path.write_text(season_nfo_content, encoding="utf-8")
+                    await run_file_io(
+                        season_nfo_path.write_text, season_nfo_content, encoding="utf-8"
+                    )
                     move_step.logs.append(ScrapeLogEntry(message="season.nfo 已生成"))
         else:
             move_step.logs.append(ScrapeLogEntry(message="NFO 生成已跳过（配置禁用）"))

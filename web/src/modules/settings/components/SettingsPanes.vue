@@ -64,7 +64,7 @@ defineProps<{
     <SystemSettings v-if="mounted.has('system')" />
   </section>
   <section v-show="active === 'logs'" class="pane" aria-label="日志">
-    <LogSettings v-if="mounted.has('logs')" />
+    <LogSettings v-if="mounted.has('logs')" :active="active === 'logs'" />
   </section>
 </template>
 

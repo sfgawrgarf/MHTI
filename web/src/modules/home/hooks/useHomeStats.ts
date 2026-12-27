@@ -1,5 +1,15 @@
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { historyApi, type HistoryRecord } from '@/modules/history'
+import { useWebSocket, type WSMessage } from '@/shared/composables/useWebSocket'
+
+const HOME_REFRESH_EVENTS = new Set([
+  'history_created',
+  'history_updated',
+  'history_deleted',
+  'history_cleared',
+  'history_restored',
+])
+const REFRESH_DEBOUNCE_MS = 300
 
 export function useHomeStats() {
   const loading = ref(false)
@@ -11,6 +21,9 @@ export function useHomeStats() {
   const recentTasks = computed(() => records.value.slice(0, 10))
   const weeklyStats = ref<{ label: string; value: number }[]>([])
   let generation = 0
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null
+
+  const { registerHandler, unregisterHandler } = useWebSocket()
 
   async function refresh() {
     const request = ++generation
@@ -37,7 +50,34 @@ export function useHomeStats() {
     }
   }
 
-  onMounted(refresh)
+  function scheduleRefresh() {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+    }
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null
+      void refresh()
+    }, REFRESH_DEBOUNCE_MS)
+  }
+
+  function handleWSMessage(msg: WSMessage) {
+    if (HOME_REFRESH_EVENTS.has(msg.type)) {
+      scheduleRefresh()
+    }
+  }
+
+  onMounted(() => {
+    registerHandler(handleWSMessage)
+    void refresh()
+  })
+
+  onUnmounted(() => {
+    unregisterHandler(handleWSMessage)
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+  })
 
   return {
     loading,

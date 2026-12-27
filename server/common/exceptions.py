@@ -80,11 +80,12 @@ class AppException(Exception):
     def to_dict(self) -> dict[str, Any]:
         """Convert exception to dictionary for API response."""
         return {
+            "detail": self.message,
             "error": {
                 "code": self.code.value,
                 "message": self.message,
                 "details": self.details,
-            }
+            },
         }
 
 
